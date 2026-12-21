@@ -632,19 +632,59 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     return 0
 
 
-def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None) -> int:
+def _simd_info() -> str:
+    """ميزات SIMD في المعالج — تحدّد مسار التسريع الذي يستخدمه tinyasr.
+
+    المحرّك يكتشف المستوى وقت التشغيل (AVX512 > AVX2 > AVX > SSE2). النسخة
+    الأقدم من المعالج بلا AVX2 تعني مسار SSE2 أبطأ بـ~3.7 مرة، لذا نطبعه
+    في السجل حتى نعرف سبب البطء عند قياس الأداء.
+    """
+    # مفاتيح numpy بأحرف كبيرة: AVX512F / AVX2 / FMA3 / AVX / SSE42
+    names = (("AVX512F", "avx512"), ("AVX2", "avx2"), ("FMA3", "fma"),
+             ("AVX", "avx"), ("SSE42", "sse4.2"))
+    feats: dict[str, bool] = {}
+    for mod in ("numpy._core._multiarray_umath", "numpy.core._multiarray_umath"):
+        try:
+            feats = dict(__import__(mod, fromlist=["x"]).__cpu_features__)
+            break
+        except Exception:  # noqa: BLE001 — بناء numpy بلا هذه الخاصية
+            continue
+    if not feats:
+        return "غير معروف (numpy بلا __cpu_features__)"
+    flags = " ".join(f"{label}={'نعم' if feats.get(key) else 'لا'}" for key, label in names)
+
+    # نفس منطق `x86()` في المحرّك (engine-src/src/kernels.rs) — المسار المتوقع
+    avx2 = bool(feats.get("AVX2")) and bool(feats.get("FMA3"))
+    avx512 = (avx2 and all(feats.get(k) for k in
+                           ("AVX512F", "AVX512BW", "AVX512DQ", "AVX512VL")))
+    level = ("AVX512" if avx512 else "AVX2" if avx2
+             else "AVX" if feats.get("AVX") else "SSE2 (الأبطأ ~3.7x)")
+    return f"{flags} ← مسار المحرّك: {level}"
+
+
+def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None,
+            max_seconds: float | None = None) -> int:
     """تفريغ ملف من سطر الأوامر. يعيد 0 عند النجاح و1 عند الفشل.
 
     نلتقط كل استثناء هنا عن قصد: في النسخة المجمّعة على ويندوز (windowed)
     يعرض PyInstaller نافذة خطأ عند أي استثناء غير مُعالَج، وهذه النافذة
     تُعلّق عمليات CI إلى الأبد.
+
+    كل الطباعة هنا `flush=True` لأن المخرجات تُوجَّه إلى ملف في النسخة
+    المجمّعة، وبدون ذلك لا تظهر النتائج إلا عند امتلاء المخزّن (8KB) — وهو
+    ما يجعل قياس الأداء المستمر من CI مستحيلًا.
     """
     try:
         engines = EngineCache(models_dir, lib_path)
-        print(f"الملف: {path}\nاللغة: {lang}")
+        print(f"الملف: {path}\nاللغة: {lang}", flush=True)
+        print(f"النظام: {os.cpu_count()} منطقي | خيوط المحرّك: {engines.threads} | "
+              f"SIMD: {_simd_info()}", flush=True)
         t0 = time.time()
         pcm = load_audio(path)
-        print(f"صوت: {pcm.size / SAMPLE_RATE:.1f} ثانية | فك الترميز {time.time() - t0:.1f}s")
+        if max_seconds and pcm.size > int(SAMPLE_RATE * max_seconds):
+            pcm = pcm[: int(SAMPLE_RATE * max_seconds)]
+        dur = pcm.size / SAMPLE_RATE
+        print(f"صوت: {dur:.1f} ثانية | فك الترميز {time.time() - t0:.1f}s", flush=True)
         engine = engines.get(lang)
         t0 = time.time()
 
@@ -652,10 +692,12 @@ def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None) -> in
             print(f"\r{int(p * 100):3d}%", end="", flush=True)
 
         text = engine.transcribe(pcm, progress=_pct)
-        print(f"\n({time.time() - t0:.2f}s)\n\n{text}")
+        took = time.time() - t0
+        print(f"\n({took:.2f}s) | معامل السرعة {took / max(0.001, dur):.2f}x "
+              f"(1.00x = الزمن الحقيقي)\n\n{text}", flush=True)
         engines.unload()
         if not text.strip():
-            print("تحذير: لم يُرجع المحرّك أي نص", file=sys.stderr)
+            print("تحذير: لم يُرجع المحرّك أي نص", file=sys.stderr, flush=True)
             return 1
         return 0
     except Exception:  # noqa: BLE001
@@ -694,6 +736,8 @@ def main(argv: list[str] | None = None) -> int:
     ensure_stdio()
     parser = argparse.ArgumentParser(description="مُملي للكمبيوتر")
     parser.add_argument("--transcribe", metavar="FILE", help="تفريغ ملف بدون واجهة")
+    parser.add_argument("--max-seconds", type=float, default=None, metavar="N",
+                        help="التفريغ أول N ثانية فقط من الملف (لقياس الأداء سريعًا)")
     parser.add_argument("--lang", default="ar", choices=sorted(LANG_MODELS))
     parser.add_argument("--models", type=Path, default=None, help="مجلد النماذج")
     parser.add_argument("--lib", type=Path, default=None, help="مسار مكتبة المحرّك")
@@ -714,7 +758,8 @@ def main(argv: list[str] | None = None) -> int:
     lib_path = args.lib or (base_dir() / "engine" / _lib_name())
 
     if args.transcribe:
-        return run_cli(args.transcribe, args.lang, models_dir, lib_path)
+        return run_cli(args.transcribe, args.lang, models_dir, lib_path,
+                       max_seconds=args.max_seconds)
     return run_gui(models_dir, lib_path, autotest=args.autotest,
                    autotest_live=args.autotest_live, autotest_vk=args.autotest_vk,
                    autotest_focus=args.autotest_focus)
