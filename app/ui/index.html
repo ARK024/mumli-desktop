@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مُملي للكمبيوتر</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="logo">🎙️</div>
+    <div>
+      <h1>مُملي <span class="sub">للكمبيوتر</span></h1>
+      <p class="tagline">تفريغ صوتي وإملاء بالعربية والإنجليزية — على جهازك، دون إنترنت</p>
+    </div>
+  </div>
+  <div class="controls">
+    <select id="lang" title="لغة التعرّف">
+      <option value="ar">العربية</option>
+      <option value="en">English</option>
+    </select>
+    <button id="theme" class="icon-btn" title="تبديل الوضع الداكن/الفاتح">🌙</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button data-tab="file" class="active">📁 تفريغ ملف</button>
+  <button data-tab="live">🎙️ إملاء مباشر</button>
+</nav>
+
+<div class="hotkey-bar" title="اضغط هذا الاختصار في أي تطبيق لبدء الإملاء">
+  ⌨️ اختصار الإملاء العالمي: <b dir="ltr">Ctrl + Shift + Space</b>
+  <span>— يبدأ الإملاء ويلصق النص تلقائيًا في أي تطبيق</span>
+</div>
+
+<main>
+
+  <!-- ==================== تفريغ ملف ==================== -->
+  <section id="tab-file">
+
+    <div id="drop" class="drop" role="button" tabindex="0">
+      <div class="drop-icon">🎧</div>
+      <button id="pick" class="primary">اختر ملفًا صوتيًا</button>
+      <p class="drop-hint">أو اسحب الملف وأفلته هنا — mp3 · m4a · wav · ogg · flac · 3gp…</p>
+      <p class="hint">🔒 الملف لا يغادر جهازك أبدًا</p>
+    </div>
+
+    <div id="job" class="card" hidden>
+      <div class="job-head">
+        <span id="job-name" class="job-name"></span>
+        <span id="job-pct" class="job-pct">0%</span>
+      </div>
+      <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+      <div id="job-status" class="status">جارٍ فك الترميز…</div>
+      <button id="cancel" class="ghost">إلغاء</button>
+    </div>
+
+    <div id="result" class="card" hidden>
+      <textarea id="text" readonly spellcheck="false" placeholder="سيظهر النص هنا…"></textarea>
+      <div class="actions">
+        <button id="copy" class="primary">📋 نسخ النص</button>
+        <button id="save">💾 حفظ كملف .txt</button>
+        <button id="again" class="ghost">🔄 تفريغ ملف آخر</button>
+      </div>
+    </div>
+
+    <div id="error" class="error" hidden></div>
+  </section>
+
+  <!-- ==================== إملاء مباشر ==================== -->
+  <section id="tab-live" hidden>
+    <div class="live-controls">
+      <button id="mic" class="mic">🎙️ ابدأ الإملاء</button>
+      <div id="live-timer" class="timer" hidden>00:00</div>
+    </div>
+
+    <div class="card live-text">
+      <div id="live-output" class="live-output">
+        <span id="live-committed"></span><span id="live-partial" class="partial"></span>
+      </div>
+      <p id="live-placeholder" class="placeholder">اضغط زر المايك وابدأ الكلام — يظهر النص أثناء حديثك.</p>
+      <div class="actions">
+        <button id="live-copy" class="primary">📋 نسخ النص</button>
+        <button id="live-clear" class="ghost">🧹 مسح</button>
+      </div>
+    </div>
+
+    <p class="hint center">🔒 الصوت يُعالَج داخل جهازك فقط — لا يُرسل لأي خادم.</p>
+    <div id="live-error" class="error" hidden></div>
+  </section>
+
+</main>
+
+<footer>
+  يعمل بالكامل على جهازك · بدون إنترنت · بدون إعلانات ·
+  <span dir="ltr">GPL-3.0 · tinyasr</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

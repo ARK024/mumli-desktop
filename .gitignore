@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# نتائج البناء
+build/
+dist/
+*.spec.bak
+
+# النماذج — تُجلب بـ `python scripts/fetch_models.py` (كبيرة جدًا للحفظ في git)
+models/
+
+# مصدر المحرّك — مستودع منفصل (https://github.com/dkaraush/tinyasr)
+engine-src/
+
+# مكتبة المحرّك لـ ليندوز/ماك — تُبنى محليًا (نسخة ويندوز tinyasr.dll محفوظة في المستودع)
+engine/libtinyasr.so
+engine/libtinyasr.dylib
+
+# سجلات وأدوات الاختبار
+mumli.log
+*.log
+.pytest_cache/
+.ruff_cache/
