@@ -6,6 +6,7 @@ venv/
 # نتائج البناء
 build/
 dist/
+release/
 *.spec.bak
 
 # النماذج — تُجلب بـ `python scripts/fetch_models.py` (كبيرة جدًا للحفظ في git)

@@ -204,9 +204,10 @@ def main() -> int:
 
     name = f"mumli-desktop-{args.version}-{target}"
     print("==> الضغط في zip…", flush=True)
-    # الحزمة الكاملة خارج dist/ حتى لا يرفعها CI (أثره dist/*.zip) —
+    # الحزمة الكاملة خارج dist/ حتى لا يرفعها CI — نمطه dist/*.zip يمتد إلى
+    # المجلدات الفرعية أيضًا (قِيس: ضمّ dist/full/*.zip إلى الأثر فصار 177MB).
     # المستخدم ينزّلها مرة واحدة، وكل تحديث لاحق = حزمة البرنامج فقط.
-    z = make_zip(folder, name, out_dir=DIST / "full")
+    z = make_zip(folder, name, out_dir=ROOT / "release")
     za = make_zip(folder, f"{name}-app", exclude=("models",))
     print(f"\n✅ النسخة المحمولة: {folder}")
     print(f"✅ الحزمة الكاملة (تنزيل أول فقط): {z} ({human(z.stat().st_size)})")
