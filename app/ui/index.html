@@ -8,43 +8,68 @@
 </head>
 <body>
 
+<!-- مجموعة أيقونات SVG (خط واحد · لون واحد · بلا إيموجي) -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="21"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><line x1="3" y1="10" x2="3" y2="14"/><line x1="7" y1="6" x2="7" y2="18"/><line x1="11" y1="3" x2="11" y2="21"/><line x1="15" y1="7" x2="15" y2="17"/><line x1="19" y1="10" x2="19" y2="14"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M10 14h4"/></symbol>
+</svg>
+
 <header>
   <div class="brand">
-    <div class="logo">🎙️</div>
+    <div class="logo" aria-hidden="true"><svg class="ic"><use href="#i-mic"/></svg></div>
     <div>
       <h1>مُملي <span class="sub">للكمبيوتر</span></h1>
       <p class="tagline">تفريغ صوتي وإملاء بالعربية والإنجليزية — على جهازك، دون إنترنت</p>
     </div>
   </div>
   <div class="controls">
-    <select id="lang" title="لغة التعرّف">
-      <option value="ar">العربية</option>
-      <option value="en">English</option>
-    </select>
-    <button id="theme" class="icon-btn" title="تبديل الوضع الداكن/الفاتح">🌙</button>
+    <button id="theme" class="icon-btn" title="تبديل الوضع الداكن/الفاتح" aria-label="تبديل الوضع الداكن/الفاتح">
+      <svg class="ic" aria-hidden="true"><use id="theme-use" href="#i-moon"/></svg>
+    </button>
   </div>
 </header>
 
-<nav class="tabs">
-  <button data-tab="file" class="active">📁 تفريغ ملف</button>
-  <button data-tab="live">🎙️ إملاء مباشر</button>
+<nav class="tabs" role="tablist" aria-label="أقسام البرنامج">
+  <button role="tab" data-tab="file" class="active" aria-selected="true" aria-controls="tab-file" title="تحويل ملف صوتي إلى نص">
+    <svg class="ic" aria-hidden="true"><use href="#i-file"/></svg><span class="t">تفريغ ملف</span>
+  </button>
+  <button role="tab" data-tab="live" aria-selected="false" aria-controls="tab-live" title="إملاء مباشر يكتب في أي تطبيق مفتوح">
+    <svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="t">إملاء مباشر</span>
+  </button>
+  <button role="tab" data-tab="settings" aria-selected="false" aria-controls="tab-settings" title="اللغة والوضع والمظهر">
+    <svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span class="t">إعدادات</span>
+  </button>
 </nav>
 
-<div class="hotkey-bar" title="الزر العائم يظهر فوق كل شيء في أسفل يمين الشاشة">
-  🎤 الزر العائم: <b>اضغط للكلام</b>
-  <span>— يكتب النص مباشرة في أي تطبيق مفتوح أثناء حديثك، بلا اختصار ولا لصق</span>
+<div class="hotkey-bar" title="الزر العائم يظهر فوق كل شيء أسفل يمين الشاشة، ويكتب في أي تطبيق مفتوح — بلا اختصار ولا لصق">
+  <svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg>
+  <b>اضغط للكلام</b> — يكتب في أي تطبيق
 </div>
 
 <main>
 
   <!-- ==================== تفريغ ملف ==================== -->
-  <section id="tab-file">
+  <section id="tab-file" role="tabpanel" aria-label="تفريغ ملف">
 
-    <div id="drop" class="drop" role="button" tabindex="0">
-      <div class="drop-icon">🎧</div>
-      <button id="pick" class="primary">اختر ملفًا صوتيًا</button>
+    <div id="drop" class="drop" role="button" tabindex="0" aria-label="اختر ملفًا صوتيًا أو أفلته هنا">
+      <div class="drop-icon" aria-hidden="true"><svg class="ic"><use href="#i-wave"/></svg></div>
+      <button id="pick" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-file"/></svg><span class="t">اختر ملفًا صوتيًا</span></button>
       <p class="drop-hint">أو اسحب الملف وأفلته هنا — mp3 · m4a · wav · ogg · flac · 3gp…</p>
-      <p class="hint">🔒 الملف لا يغادر جهازك أبدًا</p>
+      <p class="hint"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> الملف لا يغادر جهازك أبدًا</p>
     </div>
 
     <div id="job" class="card" hidden>
@@ -54,46 +79,101 @@
       </div>
       <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
       <div id="job-status" class="status">جارٍ فك الترميز…</div>
-      <button id="cancel" class="ghost">إلغاء</button>
+      <button id="cancel" class="ghost"><span class="t">إلغاء</span></button>
     </div>
 
     <div id="result" class="card" hidden>
-      <textarea id="text" readonly spellcheck="false" placeholder="سيظهر النص هنا…"></textarea>
+      <textarea id="text" readonly spellcheck="false" placeholder="سيظهر النص هنا…" aria-label="النص المفرَّغ"></textarea>
       <div class="actions">
-        <button id="copy" class="primary">📋 نسخ النص</button>
-        <button id="save">💾 حفظ كملف .txt</button>
-        <button id="again" class="ghost">🔄 تفريغ ملف آخر</button>
+        <button id="copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
+        <button id="save"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كملف .txt</span></button>
+        <button id="again" class="ghost"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span class="t">تفريغ ملف آخر</span></button>
       </div>
     </div>
 
-    <div id="error" class="error" hidden></div>
+    <div id="error" class="error" role="alert" hidden></div>
   </section>
 
   <!-- ==================== إملاء مباشر ==================== -->
-  <section id="tab-live" hidden>
+  <section id="tab-live" hidden role="tabpanel" aria-label="إملاء مباشر">
     <div class="card">
-      <h2>🎙️ إملاء مباشر — يكتب في أي تطبيق</h2>
-      <p class="hint">هذا هو <b>نفس زر المايك العائم</b> أسفل يمين الشاشة: اضغط أيًّا منهما — ويُكتب النص مباشرة في التطبيق الذي تركّز عليه، وتظهر نسخة هنا للمتابعة.</p>
+      <h2><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="t"> إملاء مباشر — يكتب في أي تطبيق</span></h2>
+      <p class="hint" title="زر المايك هنا والزر العائم أسفل يمين الشاشة يبدآن نفس الجلسة: الهدف هو التطبيق الذي تركّز عليه، والنص يظهر هنا نسخة للمتابعة.">نفس <b>الزر العائم</b> — يكتب في التطبيق المركّز، ونسخة هنا للمتابعة.</p>
       <div class="live-controls">
-        <button id="mic" class="mic">🎙️ ابدأ الإملاء</button>
-        <div id="live-timer" class="timer" hidden>00:00</div>
-        <span id="live-target" class="live-target">🎯 يُكتب في: —</span>
+        <button id="mic" class="mic" aria-pressed="false">
+          <svg class="ic" aria-hidden="true"><use id="mic-use" href="#i-mic"/></svg><span class="t" id="mic-label">ابدأ الإملاء</span>
+        </button>
+        <div id="live-timer" class="timer" hidden aria-live="off">00:00</div>
+        <span id="live-target" class="live-target"><svg class="ic" aria-hidden="true"><use href="#i-target"/></svg><span class="t"> الهدف: —</span></span>
       </div>
     </div>
 
     <div class="card live-text">
-      <div id="live-output" class="live-output">
+      <div id="live-output" class="live-output" aria-live="polite" aria-label="نص الإملاء">
         <span id="live-committed"></span><span id="live-partial" class="partial"></span>
       </div>
-      <p id="live-placeholder" class="placeholder">اضغط المايك — يُكتب النص في التطبيق المركّز، وتظهر نسخة هنا للمتابعة.</p>
+      <p id="live-placeholder" class="placeholder">اضغط المايك — يُكتب النص في التطبيق المركّز، وتظهر نسخة هنا.</p>
       <div class="actions">
-        <button id="live-copy" class="primary">📋 نسخ النص</button>
-        <button id="live-clear" class="ghost">🧹 مسح</button>
+        <button id="live-copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
+        <button id="live-clear" class="ghost"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg><span class="t">مسح</span></button>
       </div>
     </div>
 
-    <p class="hint center">🔒 الصوت يُعالَج داخل جهازك فقط — لا يُرسل لأي خادم.</p>
-    <div id="live-error" class="error" hidden></div>
+    <p class="hint center"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> الصوت يُعالَج داخل جهازك فقط — لا يُرسل لأي خادم.</p>
+    <div id="live-error" class="error" role="alert" hidden></div>
+  </section>
+
+  <!-- ==================== إعدادات ==================== -->
+  <section id="tab-settings" hidden role="tabpanel" aria-label="إعدادات">
+
+    <div class="card">
+      <h2><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span class="t"> الإعدادات</span></h2>
+
+      <div class="set-row">
+        <label class="set-label" for="lang">لغة التعرّف</label>
+        <select id="lang" title="لغة التعرّف الصوتي — تُحفظ للتشغيل القادم">
+          <option value="ar">العربية</option>
+          <option value="en">English</option>
+        </select>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label" id="lbl-mode">وضع الزر العائم</span>
+        <div class="seg" role="radiogroup" aria-labelledby="lbl-mode">
+          <button class="seg-btn on" data-mode="dictate" role="radio" aria-checked="true" title="يكتب كلامك نصًا في التطبيق">
+            <svg class="ic" aria-hidden="true"><use href="#i-pen"/></svg><span class="t"> إملاء</span>
+          </button>
+          <button class="seg-btn" data-mode="command" role="radio" aria-checked="false" title="ينفّذ أوامر صوتية مثل «انسخ» و«سطر جديد» — لا يكتب نصًا">
+            <svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg><span class="t"> أوامر</span>
+          </button>
+          <button class="seg-btn" data-mode="code" role="radio" aria-checked="false" title="إنجليزي + رموز ومفاتيح المحرر وصيغ الكود">
+            <svg class="ic" aria-hidden="true"><use href="#i-keyboard"/></svg><span class="t"> كود</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label" id="lbl-theme">المظهر</span>
+        <div class="seg" role="radiogroup" aria-labelledby="lbl-theme">
+          <button class="seg-btn" id="set-dark" role="radio" aria-checked="false"><span class="t">داكن</span></button>
+          <button class="seg-btn" id="set-light" role="radio" aria-checked="false"><span class="t">فاتح</span></button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label">إشارة الترحيب</span>
+        <button id="reset-tip" class="ghost" title="تظهر بطاقة صغيرة على الزر العائم في أول تشغيل"><span class="t">إظهارها في التشغيل القادم</span></button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span class="t"> الخصوصية والمعلومات</span></h2>
+      <div class="set-row"><span class="set-label">مجلد النماذج</span><span id="set-models" class="set-val" dir="ltr">…</span></div>
+      <div class="set-row"><span class="set-label">السجل</span><span class="set-val" dir="ltr">mumli.log</span></div>
+      <div class="set-row"><span class="set-label">الإعدادات</span><span class="set-val" dir="ltr">settings.json</span></div>
+      <p class="hint"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> كل المعالجة داخل جهازك — لا يُرسل أي صوت أو نص.</p>
+    </div>
+
   </section>
 
 </main>

@@ -31,11 +31,23 @@
     flex: 0 0 50px;
     min-width: 0;
   }
-  .mic { font-size: 18px; line-height: 1; flex: none; }
+  .ic {
+    width: 18px; height: 18px;
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .mic { display: flex; flex: none; color: #e8eaf0; }
+  .mic .ic { width: 20px; height: 20px; }
   .lbl {
     font-size: 13px; font-weight: 600; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis; min-width: 0;
+    transition: opacity .15s;
   }
+  :focus-visible { outline: 2px solid #7cc4ff; outline-offset: 1px; }
   .dot {
     width: 8px; height: 8px; border-radius: 50%; flex: none;
     background: #3ecf8e;
@@ -44,17 +56,20 @@
   @keyframes blink { 50% { opacity: .25; } }
   .spacer { flex: 1 1 auto; min-width: 4px; }
 
-  /* مفتاحا الوضع: ✍️ إملاء · 🎛️ أوامر — أهداف لمس كبيرة (32px) */
+  /* مفتاحا الوضع — أهداف لمس 32px بأيقونات SVG */
   .modes { display: flex; gap: 5px; flex: none; }
   .mbtn {
     width: 32px; height: 32px; padding: 0;
     border: 1px solid #2a2f3a; border-radius: 9px;
     background: #1e222b; color: #8b93a3;
-    font-size: 15px; line-height: 1; cursor: pointer;
+    line-height: 1; cursor: pointer;
     display: flex; align-items: center; justify-content: center;
+    transition: background .15s, border-color .15s, color .15s, transform .1s;
   }
+  .mbtn .ic { width: 16px; height: 16px; }
   .mbtn.on { background: #24304a; border-color: #7cc4ff; color: #7cc4ff; }
   .mbtn:hover { border-color: #4a5568; }
+  .mbtn:active { transform: scale(.92); }
 
   /* شرح ظاهر أسفل الصف — بلا hover ولا title (يُرى فورًا) */
   .sub {
@@ -85,7 +100,8 @@
     min-height: 0;
     position: relative;
   }
-  body.active .panel { display: flex; }
+  body.active .panel { display: flex; animation: rise .16s ease; }
+  @keyframes rise { from { opacity: 0; transform: translateY(-5px); } }
 
   /* بادج الأمر — صفّ مستقل أعلى اللوح (لا يغطّي النص) */
   .cmd {
@@ -98,7 +114,8 @@
     overflow: hidden; text-overflow: ellipsis;
     display: none;
   }
-  .cmd.show { display: block; }
+  .cmd.show { display: block; animation: pop .18s ease; }
+  @keyframes pop { from { opacity: 0; transform: scale(.88); } }
 
   .text {
     flex: 1;
@@ -137,28 +154,38 @@
 </style>
 </head>
 <body class="idle">
-  <div class="row" id="toggle">
-    <span class="mic">🎙️</span>
-    <span class="dot"></span>
+
+<!-- أيقونات SVG (خط واحد — بلا إيموجي) -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="21"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M10 14h4"/></symbol>
+</svg>
+
+  <div class="row" id="toggle" aria-label="زر المايك — اضغط للكلام">
+    <span class="mic" aria-hidden="true"><svg class="ic"><use id="mic-ic" href="#i-mic"/></svg></span>
+    <span class="dot" aria-hidden="true"></span>
     <span class="lbl" id="label">اضغط للكلام</span>
     <span class="spacer"></span>
-    <span class="modes">
-      <button class="mbtn on" id="m-dictate" title="إملاء: يكتب كلامك نصًا في التطبيق">✍️</button>
-      <button class="mbtn" id="m-command" title="أوامر: ينفّذ أوامر صوتية مثل «انسخ» و«سطر جديد»">🎛️</button>
-      <button class="mbtn" id="m-code" title="كود: إنجليزي + رموز ومفاتيح المحرر">⌨️</button>
+    <span class="modes" role="group" aria-label="وضع الزر">
+      <button class="mbtn on" id="m-dictate" aria-pressed="true" title="إملاء: يكتب كلامك نصًا في التطبيق"><svg class="ic" aria-hidden="true"><use href="#i-pen"/></svg></button>
+      <button class="mbtn" id="m-command" aria-pressed="false" title="أوامر: ينفّذ أوامر صوتية مثل «انسخ» و«سطر جديد»"><svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg></button>
+      <button class="mbtn" id="m-code" aria-pressed="false" title="كود: إنجليزي + رموز ومفاتيح المحرر"><svg class="ic" aria-hidden="true"><use href="#i-keyboard"/></svg></button>
     </span>
-    <span class="cnt" id="count">0</span>
+    <span class="cnt" id="count" aria-label="عدد الأحرف المكتوبة">0</span>
   </div>
 
-  <div class="sub" id="sub">✍️ يكتب كلامك في أي تطبيق</div>
+  <div class="sub" id="sub">يكتب كلامك في أي تطبيق</div>
 
-  <div class="panel">
+  <div class="panel" aria-live="polite">
     <div class="cmd" id="cmd"></div>
     <div class="text" id="text"><span class="placeholder">يظهر النص أثناء الكلام…</span></div>
     <div class="foot" id="foot">يُكتب مباشرة في التطبيق · اضغط الزر مرة أخرى للإيقاف</div>
   </div>
 
-  <div class="tip" id="tip">👇 اضغط هنا وابدأ الكلام<br>✍️ يكتب · 🎛️ أوامر · ⌨️ كود</div>
+  <div class="tip" id="tip" role="status">اضغط هنا وابدأ الكلام<br>إملاء · أوامر · كود</div>
 
 <script>
 "use strict";
@@ -177,9 +204,9 @@ const LABELS = {
 
 /* شرح ظاهر أسفل الزر (خامل) — بلا hover */
 const SUBS = {
-  dictate: "✍️ يكتب كلامك في أي تطبيق",
-  command: "🎛️ أوامر صوتية: امسح · نسخ · سطر جديد",
-  code: "⌨️ كود إنجليزي: رموز · مفاتيح · أوامر المحرّر",
+  dictate: "يكتب كلامك في أي تطبيق",
+  command: "أوامر صوتية: امسح · نسخ · سطر جديد",
+  code: "كود إنجليزي: رموز · مفاتيح · أوامر المحرّر",
 };
 
 function whenReady(cb) {
@@ -196,10 +223,17 @@ function render(st) {
   const labels = LABELS[mode];
   $("label").textContent = active ? labels[1] : labels[0];
   $("sub").textContent = SUBS[mode];
+  $("toggle").setAttribute("aria-label", (active ? "اضغط للإيقاف — " : "اضغط للكلام — ") + SUBS[mode]);
+
+  /* أيقونة المايك: مايك أثناء الخامل، مربّع إيقاف أثناء الكلام */
+  $("mic-ic").setAttribute("href", active ? "#i-stop" : "#i-mic");
 
   $("count").textContent = String(st.typed || 0);
   for (const m of ["dictate", "command", "code"]) {
-    $("m-" + m).className = m === mode ? "mbtn on" : "mbtn";
+    const b = $("m-" + m);
+    const on = m === mode;
+    b.className = on ? "mbtn on" : "mbtn";
+    b.setAttribute("aria-pressed", String(on));
   }
 
   // بادج الأمر المعروض قبل التنفيذ

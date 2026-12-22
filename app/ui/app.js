@@ -39,6 +39,7 @@ if (!window.pywebview) {
       live_stop: async () => ({ active: false, committed: "مرحبا بكم في برنامج مملي للكمبيوتر", partial: "", seconds: 0, error: null }),
       live_clear: async () => true,
       vk_first_run: async () => false,
+      vk_reset_first_run: async () => true,
       vk_state: async () => ({
         active: false, committed: "", partial: "", seconds: 0, typed: 0,
         mode: "dictate", cmd: "", warn: "", target_title: "", has_target: false, error: null,
@@ -55,20 +56,49 @@ if (!window.pywebview) {
 /* ------------------------------ الثيم ------------------------------ */
 const themeBtn = $("theme");
 function applyTheme(t) {
-  document.body.classList.toggle("light", t === "light");
-  themeBtn.textContent = t === "light" ? "☀️" : "🌙";
+  const light = t === "light";
+  document.body.classList.toggle("light", light);
+  const use = $("theme-use");
+  if (use) use.setAttribute("href", light ? "#i-sun" : "#i-moon");
+  themeBtn.setAttribute("aria-label", light ? "الانتقال للوضع الداكن" : "الانتقال لوضع فاتح");
   localStorage.setItem("mumli-theme", t);
+  /* مزامنة أزرار المظهر في الإعدادات */
+  const dk = $("set-dark"), lt = $("set-light");
+  if (dk && lt) {
+    dk.classList.toggle("on", !light); dk.setAttribute("aria-checked", String(!light));
+    lt.classList.toggle("on", light); lt.setAttribute("aria-checked", String(light));
+  }
 }
 applyTheme(localStorage.getItem("mumli-theme") || "dark");
 themeBtn.onclick = () => applyTheme(document.body.classList.contains("light") ? "dark" : "light");
+$("set-dark").onclick = () => applyTheme("dark");
+$("set-light").onclick = () => applyTheme("light");
 
 /* ---------------------------- التبويبات ---------------------------- */
-document.querySelectorAll(".tabs button").forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b === btn));
-    $("tab-file").hidden = btn.dataset.tab !== "file";
-    $("tab-live").hidden = btn.dataset.tab !== "live";
-  };
+const tabBtns = Array.from(document.querySelectorAll(".tabs button"));
+function selectTab(btn) {
+  tabBtns.forEach((b) => {
+    const on = b === btn;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", String(on));
+    $("tab-" + b.dataset.tab).hidden = !on;
+  });
+}
+tabBtns.forEach((btn) => { btn.onclick = () => selectTab(btn); });
+
+/* تنقّل التبويبات بالأسهم (RTL: اليسار = التالي) */
+document.querySelector(".tabs").addEventListener("keydown", (e) => {
+  const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+  if (!keys.includes(e.key)) return;
+  const i = tabBtns.indexOf(document.activeElement);
+  if (i < 0) return;
+  e.preventDefault();
+  let n;
+  if (e.key === "Home") n = 0;
+  else if (e.key === "End") n = tabBtns.length - 1;
+  else n = (i + (e.key === "ArrowLeft" ? 1 : -1) + tabBtns.length) % tabBtns.length;
+  selectTab(tabBtns[n]);
+  tabBtns[n].focus();
 });
 
 function showError(el, msg) {
@@ -79,9 +109,10 @@ function showError(el, msg) {
 }
 
 function flash(btn, label) {
-  const old = btn.textContent;
-  btn.textContent = label;
-  setTimeout(() => { btn.textContent = old; }, 1500);
+  const span = btn.querySelector(".t") || btn;
+  const old = span.textContent;
+  span.textContent = label;
+  setTimeout(() => { span.textContent = old; }, 1500);
 }
 
 function currentLang() {
@@ -97,6 +128,9 @@ let pollTimer = null;
 
 $("pick").onclick = (e) => { e.stopPropagation(); chooseFile(); };
 $("drop").onclick = chooseFile;
+$("drop").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); chooseFile(); }
+});
 $("drop").ondragover = (e) => { e.preventDefault(); $("drop").classList.add("dragover"); };
 $("drop").ondragleave = () => $("drop").classList.remove("dragover");
 $("drop").ondrop = async (e) => {
@@ -183,14 +217,14 @@ $("again").onclick = () => {
 
 $("copy").onclick = async () => {
   const ok = await api().copy_text($("text").value);
-  flash($("copy"), ok ? "✅ تم النسخ" : "❌ تعذّر النسخ");
+  flash($("copy"), ok ? "✓ تم النسخ" : "تعذّر النسخ");
 };
 
 $("save").onclick = async () => {
   const res = await api().save_text($("text").value);
   if (!res) return;
   if (res.startsWith("خطأ")) showError("error", res);
-  else { showError("error", null); flash($("save"), "✅ حُفظ"); }
+  else { showError("error", null); flash($("save"), "✓ حُفظ"); }
 };
 
 /* =========================== الإملاء المباشر =========================== */
@@ -221,24 +255,29 @@ function renderLive(st) {
   const active = !!st.active;
   const btn = $("mic");
   btn.classList.toggle("recording", active);
-  btn.textContent = active ? "⏹️ إيقاف" : "🎙️ ابدأ الإملاء";
+  btn.setAttribute("aria-pressed", String(active));
+  const micUse = $("mic-use");
+  if (micUse) micUse.setAttribute("href", active ? "#i-stop" : "#i-mic");
+  $("mic-label").textContent = active ? "إيقاف" : "ابدأ الإملاء";
   $("live-timer").hidden = !active;
   if (active) $("live-timer").textContent = fmtClock(st.seconds);
 
   /* الهدف والعدّاد — يظهران سواء بدأنا من هنا أو من الزر العائم */
   const tgt = $("live-target");
+  const tspan = tgt.querySelector(".t");
   if (active) {
     let line = st.target_title
-      ? "🎯 يُكتب في: " + st.target_title
-      : "🎯 سيُكتب في أول تطبيق تركّز عليه";
+      ? "يُكتب في: " + st.target_title
+      : "سيُكتب في أول تطبيق تركّز عليه";
     if (st.typed) line += " · " + st.typed + " حرف";
     if (st.warn) line += " · ⚠ " + st.warn;
-    tgt.textContent = line;
-    tgt.className = "live-target" + (st.warn ? " warn" : "");
+    tspan.textContent = " " + line;
+    tgt.classList.toggle("warn", !!st.warn);
   } else {
-    tgt.textContent = "🎯 نفس الزر العائم — النص يُكتب في التطبيق المركّز";
-    tgt.className = "live-target";
+    tspan.textContent = " نفس الزر العائم — يكتب في التطبيق المركّز";
+    tgt.classList.remove("warn");
   }
+  renderSettingsMode(st.mode);
 
   const committed = st.committed || "";
   $("live-committed").textContent = committed;
@@ -263,7 +302,7 @@ $("live-copy").onclick = async () => {
   const txt = $("live-committed").textContent + $("live-partial").textContent;
   if (!txt) return;
   const ok = await api().copy_text(txt);
-  flash($("live-copy"), ok ? "✅ تم النسخ" : "❌ تعذّر النسخ");
+  flash($("live-copy"), ok ? "✓ تم النسخ" : "تعذّر النسخ");
 };
 
 $("live-clear").onclick = async () => {
@@ -289,5 +328,31 @@ whenReady(async () => {
     }
     /* اللغة المحفوظة من التشغيل السابق */
     if (info.lang) $("lang").value = info.lang;
+    if (info.models_dir) $("set-models").textContent = info.models_dir;
   } catch {}
 });
+
+/* ============================== إعدادات ============================== */
+function renderSettingsMode(mode) {
+  document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
+    const on = b.dataset.mode === mode;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", String(on));
+  });
+}
+
+document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
+  b.onclick = async () => {
+    try {
+      const st = await api().set_mode(b.dataset.mode);
+      if (st && st.mode) renderSettingsMode(st.mode);
+    } catch {}
+  };
+});
+
+$("reset-tip").onclick = async () => {
+  try {
+    await api().vk_reset_first_run();
+    flash($("reset-tip"), "✓ جاهزة");
+  } catch {}
+};

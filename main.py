@@ -879,6 +879,11 @@ class Api:
         _save_settings({"seen": True})
         return True
 
+    def vk_reset_first_run(self) -> bool:
+        """إعادة إشارة الترحيب (زر في الإعدادات) — تظهر في التشغيل القادم."""
+        _save_settings({"seen": False})
+        return True
+
     def _live_warning(self) -> str:
         """تحذير على اللوحة: تأخر المعالجة أو صوت مفقود — سبب انخفاض الدقة."""
         if not self.live.active:
