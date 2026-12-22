@@ -142,13 +142,23 @@ def prune(folder: Path) -> None:
             p.unlink(missing_ok=True)
 
 
-def make_zip(folder: Path, name: str) -> Path:
+def make_zip(folder: Path, name: str, exclude: tuple[str, ...] = ()) -> Path:
+    """يضغط `folder` في `dist/<name>.zip`.
+
+    `exclude` أسماء مجلدات في الجذر تُترك خارج الضغط — تُستخدم لصناعة حزمة
+    «البرنامج فقط» التي تُستبدل عند كل تحديث بينما تبقى النماذج (88MB لا
+    تتغيّر بين البناءات) في مكانها.
+    """
     out = DIST / f"{name}.zip"
     out.unlink(missing_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in sorted(folder.rglob("*")):
-            if p.is_file():
-                zf.write(p, p.relative_to(folder.parent))
+            if not p.is_file():
+                continue
+            rel = p.relative_to(folder)
+            if exclude and rel.parts and rel.parts[0] in exclude:
+                continue
+            zf.write(p, p.relative_to(folder.parent))
     return out
 
 
@@ -190,7 +200,12 @@ def main() -> int:
     name = f"mumli-desktop-{args.version}-{target}"
     print("==> الضغط في zip…", flush=True)
     z = make_zip(folder, name)
-    print(f"\n✅ النسخة المحمولة: {folder}\n✅ ملف التوزيع:  {z} ({human(z.stat().st_size)})")
+    # حزمة «البرنامج فقط»: تُستبدل عند كل تحديث بينما تبقى النماذج كما هي
+    # (توفير ~80MB من بيانات المستخدم عند كل نسخة جديدة).
+    za = make_zip(folder, f"{name}-app", exclude=("models",))
+    print(f"\n✅ النسخة المحمولة: {folder}")
+    print(f"✅ ملف التوزيع الكامل: {z} ({human(z.stat().st_size)})")
+    print(f"✅ حزمة التحديث (بدون نماذج): {za} ({human(za.stat().st_size)})")
     print(f"\nللتجربة: {exe}")
     return 0
 
