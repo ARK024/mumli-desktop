@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
 from typing import Any
 
 INPUT_MOUSE = 0
@@ -191,3 +192,39 @@ def press_ctrl_v() -> bool:
         _key(VK_CONTROL, KEYEVENTF_KEYUP),
     ]
     return _send(items, "Ctrl+V")
+
+
+# --- أوامر الاختصارات (app.commands) ---------------------------------- #
+VK: dict[str, int] = {
+    "backspace": 0x08, "enter": 0x0D, "tab": 0x09, "esc": 0x1B,
+    "space": 0x20, "delete": 0x2E, "home": 0x24, "end": 0x23,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "pgup": 0x21, "pgdn": 0x22, "f5": 0x74, "f6": 0x75,
+    "ctrl": VK_CONTROL, "alt": 0x12, "shift": 0x10,
+    "a": 0x41, "c": 0x43, "t": 0x54, "v": VK_V, "w": 0x57,
+    "x": 0x58, "y": 0x59, "z": 0x5A, "r": 0x52, "s": 0x53,
+}
+
+
+def send_chord(keys: list[str]) -> bool:
+    """ضغط مفتاح/مقاطع مثل `["ctrl","a"]` — نزول بالترتيب ثم صعود بالعكس.
+
+    نفصل النزول عن الصعود بـ20ms لئلا يقرأ التطبيق الصعود قبل أن يثبت النزول
+    (مشكلة شائعة تجعل الاختصارات تبدو «مفقودة»).
+    """
+    if _user32() is None or not keys:
+        return False
+    downs: list[INPUT] = []
+    ups: list[INPUT] = []
+    for name in keys:
+        vk = VK.get(name.strip().lower())
+        if vk is None:
+            print(f"[sendinput] مفتاح غير معروف: {name!r}", flush=True)
+            return False
+        downs.append(_key(vk, 0))
+        ups.append(_key(vk, KEYEVENTF_KEYUP))
+    label = "+".join(keys)
+    if not _send(downs, f"{label} نزول"):
+        return False
+    time.sleep(0.02)
+    return _send(list(reversed(ups)), f"{label} صعود")

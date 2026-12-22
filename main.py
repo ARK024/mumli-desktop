@@ -144,9 +144,11 @@ class LiveDictation:
 
     def __init__(self, engines: EngineCache):
         self.engines = engines
-        self._lock = threading.Lock()
+        # RLock لا Lock: `stop()` و`start()` يستدعيان `state()` وهما يحملان
+        # القفل نفسه — Lock عادي يُعلّق الخيط للأبد (رُصد فعلاً في الاختبار).
+        self._lock = threading.RLock()
         self._session = None
-        self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=100)
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=100)
         self._worker: threading.Thread | None = None
         self._stream = None
         self._lang = "ar"
@@ -156,6 +158,10 @@ class LiveDictation:
         self.active = False
         self.error: str | None = None
         self.started_at = 0.0
+        # --- تشخيص الدقة (قياس بدل تخمين) ---
+        self.dropped = 0       # عيّنات أُهملت لأن الطابور امتلئ (صوت مفقود = كلمات ناقصة)
+        self.lag = 0.0         # ثوانٍ بين التقاط الصوت ومعالجته الآن
+        self.max_lag = 0.0     # أسوأ تأخر في الجلسة
 
     # ------------------------------ التحكم ----------------------------- #
     def _prepare(self, lang: str) -> None:
@@ -163,6 +169,7 @@ class LiveDictation:
         self._lang = lang
         self.committed, self.partial, self.error = [], [], None
         self._new = []
+        self.dropped, self.lag, self.max_lag = 0, 0.0, 0.0
         engine = self.engines.get(lang)
         self._session = engine.create_session(langs=resolve_langs(self._lang))
         self._queue = queue.Queue(maxsize=100)
@@ -182,9 +189,10 @@ class LiveDictation:
                 if status:
                     pass  # قفزات صغيرة متسامحة
                 try:
-                    self._queue.put_nowait(indata[:, 0].copy())
+                    self._queue.put_nowait((time.time(), indata[:, 0].copy()))
                 except queue.Full:
-                    pass  # الطابور ممتلئ: نهمل العيّنة بدل نوقف الصوت
+                    # صوت مفقود = كلمات ناقصة — نُعِد العدّ بدل الصمت
+                    self.dropped += 1
 
             self._worker = threading.Thread(target=self._run, daemon=True)
             self._worker.start()
@@ -212,9 +220,9 @@ class LiveDictation:
             if not self.active:
                 break
             try:
-                self._queue.put_nowait(pcm[i:i + step])
+                self._queue.put_nowait((time.time(), pcm[i:i + step]))
             except queue.Full:
-                pass
+                self.dropped += 1
             time.sleep(self.CHUNK_MS / 1000)  # إيقاع حقيقي كأن المايك يعمل
         try:
             self._queue.put_nowait(None)  # type: ignore[arg-type]
@@ -246,14 +254,26 @@ class LiveDictation:
                     self.error = str(ex)
                 self._session.close()
                 self._session = None
+        print(
+            f"[diag] تشخيص: تأخر أقصى={max(self.max_lag, self.lag):.2f}s | "
+            f"عيّنات مهجورة={self.dropped} (كل عيّنة 0.1s صوت) | "
+            f"محرَّر={len(words_to_text(self.committed))} حرف",
+            flush=True,
+        )
         return self.state()
 
     # ------------------------------ التشغيل ---------------------------- #
     def _run(self) -> None:
         while True:
-            chunk = self._queue.get()
-            if chunk is None:
+            item = self._queue.get()
+            if item is None:
                 return
+            captured, chunk = item
+            # تأخر الصوت: كم ثانية بين لقطته ومعالجته (كلما كبر كان المحرّك أبطأ)
+            lag = max(0.0, time.time() - captured)
+            self.lag = lag
+            if lag > self.max_lag:
+                self.max_lag = lag
             with self._lock:
                 session = self._session
                 if session is None:
@@ -301,6 +321,10 @@ class LiveDictation:
                 "partial": words_to_text(self.partial),
                 "seconds": round(time.time() - self.started_at, 1) if self.active else 0.0,
                 "error": self.error,
+                # تشخيص الدقة: تأخر المعالجة بالثواني + عيّنات صوت مفقودة
+                "lag": round(self.lag, 2),
+                "max_lag": round(self.max_lag, 2),
+                "dropped": self.dropped,
             }
 
     def final_text(self) -> str:
@@ -344,7 +368,15 @@ class Api:
         self._discard_writes = False  # إلغاء: لا يُكتب شيء بعد الضغط على «إلغاء»
         self._write_lock = threading.Lock()  # لا يتقاطع خيطان في الكتابة
         self._typed = 0  # عدد الأحرف المكتوبة في التطبيق خلال الجلسة الحالية
+        self._typed_text = ""  # نص كتبناه فعلًا (لمقارنته بالنص المُحسَّن عند الإيقاف)
         self._focus_warned = False
+        # --- وضع الزر: إملاء نصّي أو أوامر صوتية ---
+        self._mode = "dictate"  # "dictate" | "command"
+        self._cmd_buf = ""      # ما سُمع مؤخرًا في وضع الأوامر (طابور مطابقة)
+        self._cmd_timer: threading.Timer | None = None
+        self._cmd_show: str = ""   # الأمر المعروض على اللوحة قبل التنفيذ
+        self._cmd_until = 0.0      # متى يختفي العرض
+        self._lag_warned = False
         self._state: dict[str, Any] = {"phase": "idle", "progress": 0.0, "text": "", "error": None}
 
     def set_lang(self, lang: str) -> bool:
@@ -447,6 +479,8 @@ class Api:
     # --------------------- الزر العائم: إملاء متواصل ------------------ #
     def vk_toggle(self) -> dict[str, Any]:
         """نقرة الزر العائم: تبدأ الإملاء أو توقفه (تُستدعى في خيط منفصل)."""
+        # لا نُلغي الأمر المعلّق هنا: المستخدم قد يضغط الزر لإيقاف الإملاء
+        # بعد أن يقول الأمر مباشرة، فيضيع ما قاله. الإلغاء في `vk_cancel` فقط.
         if self.live.active:
             return self.vk_paste()
         return self.vk_begin()
@@ -471,8 +505,11 @@ class Api:
         target = self._capture_target()
         self._fg = target
         self._typed = 0
+        self._typed_text = ""
         self._focus_warned = False
         self._discard_writes = False
+        self._lag_warned = False
+        self._cmd_buf = ""
         self._vk_error = None
 
         st = self.live_start(self.current_lang)
@@ -489,7 +526,7 @@ class Api:
             try:
                 ov.show()
                 focus.make_noactivate_by_title(OVERLAY_TITLE)  # بعد الإظهار
-                self._resize_overlay(520, 250)
+                self._resize_overlay(340, 130)
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] فشل إظهار/تغيير نافئة الزر: {ex}", flush=True)
 
@@ -531,12 +568,74 @@ class Api:
             return
         while not stop.is_set():
             try:
+                self._check_lag()
                 text = self.live.drain_new_text()
                 if text:
                     self._write(text, focus, insert)
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] خطأ في خيط الكتابة: {ex}", flush=True)
             stop.wait(0.1)
+
+    def _check_lag(self) -> None:
+        """إن تأخر المحرّك عن الصوت نُنبّه مرة واحدة (فقد كلمات = دقة أقل)."""
+        lag = self.live.lag
+        if lag > 2.0 and not self._lag_warned:
+            self._lag_warned = True
+            print(
+                f"[diag] تأخر المعالجة {lag:.1f}s — الصوت يتقدّم على المحرّك؛ "
+                f"قد تُهمل عيّنات. تكلّم أبطأ أو انتظر.",
+                flush=True,
+            )
+
+    # -------------------------- الأوامر الصوتية ------------------------ #
+    def _cancel_pending_command(self) -> None:
+        """إلغاء أمر معلّق قبل تنفيذه (الضغط على الزر = إلغاء)."""
+        t = self._cmd_timer
+        if t is not None:
+            t.cancel()
+            self._cmd_timer = None
+            if self._cmd_show:
+                print("[cmd] أُلغي الأمر المعلّق قبل التنفيذ", flush=True)
+            self._cmd_show, self._cmd_until = "", 0.0
+
+    def _command(self, text: str, dest: Any) -> None:
+        """وضع الأوامر: مطابقة بجدول مغلق + عرض 400ms + تنفيذ."""
+        from app import commands
+
+        self._cmd_buf = (self._cmd_buf + " " + text).strip()[-60:]
+        hit = commands.match(self._cmd_buf)
+        if hit is None:
+            # لا تنفيذ — نعرض فقط ما سُمع حتى لا يُكتب نص غير مقصود
+            self._cmd_show = f"؟ {text.strip()[:24]}"
+            self._cmd_until = time.time() + 1.2
+            print(f"[cmd] غير مطابق: {self._cmd_buf!r}", flush=True)
+            return
+
+        label, actions = hit
+        self._cmd_buf = ""
+        self._cancel_pending_command_timer_only()  # أمر سابق لم يُنفَّذ بعد
+        self._cmd_show = f"🎛 {label}"
+        self._cmd_until = time.time() + 0.4
+        print(f"[cmd] أمر مطابق: {label} ← {text!r} | هدف={dest!r}", flush=True)
+
+        def _go() -> None:
+            self._cmd_timer = None
+            if self._discard_writes:
+                return
+            with self._write_lock:
+                ok = commands.execute(actions)
+            print(f"[cmd] تنفيذ {label}: {'✓' if ok else '✗'}", flush=True)
+
+        timer = threading.Timer(0.4, _go)
+        timer.daemon = True
+        self._cmd_timer = timer
+        timer.start()
+
+    def _cancel_pending_command_timer_only(self) -> None:
+        t = self._cmd_timer
+        if t is not None:
+            t.cancel()
+            self._cmd_timer = None
 
     def _write(self, text: str, focus: Any, insert: Any) -> None:
         """كتابة النص حيث يجب أن يذهب — يتصرّف كلوحة مفاتيح حقيقية.
@@ -563,8 +662,13 @@ class Api:
                             self._focus_warned = True
                             print(f"[vk] تعذّر إعادة التركيز إلى {dest!r}", flush=True)
                     time.sleep(0.08)
+            if self._mode == "command":
+                # وضع الأوامر: لا نكتب النص بل نُطابقه بجدول الأوامر
+                self._command(text, dest)
+                return
             if insert.write(text):
                 self._typed += len(text)
+                self._typed_text += text
                 print(f"[vk] كُتب ({self._typed}) في {dest!r}: {text.strip()[:60]}", flush=True)
             else:
                 print("[vk] فشلت الكتابة:", text[:40], flush=True)
@@ -580,22 +684,53 @@ class Api:
         if text:
             self._write(text, focus, insert)
         fg, self._fg = self._fg, None
-        self._resize_overlay(190, 52)
+        self._resize_overlay(215, 52)
         print(
             f"[vk] إيقاف: كُتب {self._typed} حرف | هدف={fg!r} | "
             f"محرَّر={len(st.get('committed') or '')} حرف | خطأ={st.get('error')!r}",
             flush=True,
         )
+        self._diag_replace(st)
         return st
+
+    def _diag_replace(self, st: dict[str, Any]) -> None:
+        """قياس: هل النص المُحسَّن (full-context عند الإيقاف) يختلف عمّا كُتب؟
+
+        إن اختلف كثيرًا فمعناه أن ما في التطبيق (نص جشِع أثناء الكلام) أدقّ
+        ناقصًا من المُحسَّن — وهي إحدى فرضيتي انخفاض الدقة.
+        """
+        if self._mode != "dictate":
+            return
+        import difflib
+
+        final = (st.get("committed") or "").strip()
+        typed = self._typed_text.strip()
+        if not final and not typed:
+            return
+        ratio = difflib.SequenceMatcher(None, typed, final).ratio()
+        print(
+            f"[diag] replace: كُتب={len(typed)} حرف | المُحسَّن={len(final)} حرف | "
+            f"تطابق={ratio:.0%}",
+            flush=True,
+        )
+        if ratio < 0.97:
+            print(
+                "[diag] النص المُحسَّن يختلف عمّا كُتب فعلًا — مؤشر على أن "
+                "الجشِع أثناء الكلام أقل دقة (معالجة في المرحلة 2)",
+                flush=True,
+            )
 
     def vk_cancel(self) -> dict[str, Any]:
         """إيقاف دون كتابة ما تبقّى (إلغاء)."""
-        st = self.live.stop()
+        # الإلغاء أولًا قبل أي انتظار: أي أمر معلّق يُسقط فورًا ولا يُنفَّذ
+        # حتى لو تأخّر إيقاف الجلسة بعد نافذة الـ400ms.
+        self._cancel_pending_command()
         self._discard_writes = True   # أي نص لاحق يُهمل — هذا إلغاء
+        st = self.live.stop()
         self._stop_writer()
         self.live.drain_new_text()  # نُفرّغ حتى لا يكتبه الخيط التالي
         self._fg = None
-        self._resize_overlay(190, 52)
+        self._resize_overlay(215, 52)
         print("[vk] إلغاء الإملاء", flush=True)
         return st
 
@@ -604,7 +739,31 @@ class Api:
         st["typed"] = self._typed
         st["has_target"] = self._fg is not None
         st["error"] = st.get("error") or self._vk_error
+        st["mode"] = self._mode
+        now = time.time()
+        st["cmd"] = self._cmd_show if (self._cmd_show and now < self._cmd_until) else ""
+        st["warn"] = self._live_warning()
         return st
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        """تبديل وضع الزر: إملاء نصّي ✍️ أو أوامر صوتية 🎛️ (المايك نفسه)."""
+        if mode in ("dictate", "command") and mode != self._mode:
+            self._mode = mode
+            self._cmd_buf = ""
+            self._cancel_pending_command()
+            print(f"[vk] الوضع: {'🎛️ أوامر' if mode == 'command' else '✍️ إملاء'}", flush=True)
+        return self.vk_state()
+
+    def _live_warning(self) -> str:
+        """تحذير على اللوحة: تأخر المعالجة أو صوت مفقود — سبب انخفاض الدقة."""
+        if not self.live.active:
+            return ""
+        bits = []
+        if self.live.lag > 2.0:
+            bits.append(f"⚠ تأخر {self.live.lag:.1f}s — تكلّم أبطأ")
+        if self.live.dropped:
+            bits.append(f"⚠ فقد {self.live.dropped} عيّنة صوت")
+        return " · ".join(bits)
 
     def _resize_overlay(self, width: int, height: int) -> None:
         """نافئة صغيرة خاملة، وكبيرة أثناء الكلام — مثبّتة أسفل يمين الشاشة."""
@@ -661,6 +820,7 @@ class Api:
 
     def shutdown(self) -> None:
         """إيقاف كل الخيوط عند الخروج — بلا نداءات مفقودة."""
+        self._cancel_pending_command()
         self._discard_writes = True
         self._stop_writer()
         try:
@@ -713,7 +873,7 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     # frameless لشكل «أيقونة». easy_drag يتيح السحب بالضغط والتحريك، والنقرة
     # البلاحركة تصل الصفحة فتعمل (لأنه لا يمنع انتشار الحدث).
     sw, sh = _screen_size()
-    pill_w, pill_h = 190, 52
+    pill_w, pill_h = 215, 52
     overlay = webview.create_window(
         OVERLAY_TITLE,
         url=(resource_dir() / "app" / "ui" / "vk.html").as_uri(),
