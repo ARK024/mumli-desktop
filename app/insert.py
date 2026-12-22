@@ -4,9 +4,10 @@
 المركّز **دون لمس الحافظة** — وحده يصلح للإملاء المتواصل الذي يرسل مقاطعًا
 متتابعة أثناء الكلام.
 
-الاحتياطي: الحافظة + Ctrl+V — تعمل في أي تطبيق يدعم اللصق، لكنها تُدمّر
-حافظة المستخدم لكلّ مقطع، لذا نستخدمها فقط إذا فشلت الكتابة المباشرة
-(طرفية/لعبة تلتقط المفاتيح الخام) أو على غير ويندوز.
+الاحتياطي: الحافظة + Ctrl+V (كلاهما عبر `app.sendinput` — بلا pynput)، ويعمل
+في أي تطبيق يدعم اللصق، لكنه يُدمّر حافظة المستخدم لكلّ مقطع، لذا يُستخدم
+فقط إذا فشلت الكتابة المباشرة (طرفية/لعبة تلتقط المفاتيح الخام) أو على
+غير ويندوز.
 """
 
 from __future__ import annotations
@@ -35,7 +36,6 @@ def paste(text: str, restore_clipboard: bool = False) -> bool:
         return False
     try:
         import pyperclip
-        from pynput.keyboard import Controller, Key
     except Exception as ex:  # noqa: BLE001
         print(f"[insert] الحافظة غير متاحة: {ex}", flush=True)
         return False
@@ -55,10 +55,11 @@ def paste(text: str, restore_clipboard: bool = False) -> bool:
 
     time.sleep(0.15)  # وقت للنافئة كي تقرأ الحافظة
     try:
-        kb = Controller()
-        with kb.pressed(Key.ctrl):
-            kb.press("v")
-            kb.release("v")
+        from app import sendinput
+
+        if not sendinput.press_ctrl_v():
+            print("[insert] فشل إرسال Ctrl+V", flush=True)
+            return False
     except Exception as ex:  # noqa: BLE001
         print(f"[insert] فشل إرسال Ctrl+V: {ex}", flush=True)
         return False

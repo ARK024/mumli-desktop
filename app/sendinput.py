@@ -1,36 +1,49 @@
 """حقن المفاتيح مباشرة عبر `SendInput` (ويندوز) — الكتابة في التطبيق المركّز.
 
 لماذا ليس «حافظة + Ctrl+V»: الإملاء المتواصل يرسل مقاطعًا متتابعة أثناء
-الكلام، واللصق يدمّر حافظة المستخدم ويكتب فوق ما كُتب للتوّ قبل قليل.
+الكلام، واللصق يُدمّر حافظة المستخدم ويكتب فوق ما كُتب للتوّ قبل قليل.
 `KEYEVENTF_UNICODE` يرسل أيّ حرف (عربي أو إنجليزي أو رمز) إلى التطبيق
 المركّز **دون لمس الحافظة إطلاقًا**.
+
+**دقة حجم `INPUT` شرط عمل كل شيء**: ويندوز يرفض `SendInput` إذا لم يكن
+`cbSize` مساويًا لـ`sizeof(INPUT)` تمامًا (يرجّع 0 بصمت). على x64 يجب أن
+يكون 40 بايت — ويلزم أن يحوي `union` كل الحقول (`MOUSEINPUT` أطولها بـ32)
+وإلّا صار 32 ورُفض. هذا الخلل أُصلح هنا.
 
 يعمل في: المحررات، متصفحات Chrome/Firefox/Edge، Word/Excel، تطبيقات Electron،
 معظم تطبيقات ويندوز العادية.
 لا يعمل في: بعض الطرفيات والألعاب التي تلتقط المفاتيح الخام — لذا
-`app.insert.write()` يحتفظ باللصق كاحتياطي.
+`app.insert.write()` يحتفظ باللصق كاحتياطي (بـ`Ctrl+V` مبني هنا أيضًا).
 
 ملاحظات تنفيذية:
 - `KEYEVENTF_UNICODE` يتجاهل `wVk` ويقرأ الحرف من `wScan`.
 - كلّ حرف يحتاج حدثَي نزول وصعود.
-- `\n` يُرسَل كـ`\r` لأن محرّرات ويندوز تنتظِر عودة السطر (CR).
-- على غير ويندوز يُرجع `False` فينتقل المستدعي إلى الحافظة (اختبار محلي).
+- `\\n` يُرسَل كـ`\\r` لأن محرّرات ويندوز تنتظر عودة السطر (CR).
+- على غير ويندوز يُرجع `False` فينتقل المستدعي إلى الاحتياطي (اختبار محلي).
 """
 
 from __future__ import annotations
 
 import ctypes
 import sys
+from typing import Any
 
+INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+INPUT_HARDWARE = 2
+
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+
+VK_CONTROL = 0x11
+VK_V = 0x56
 
 # حدّ دفع واحد — لا نرسل مصفوفة ضخمة في نداء واحد
 _BATCH = 128
 
 _WORD = ctypes.c_uint16
 _DWORD = ctypes.c_uint32
+_PTR = ctypes.c_size_t  # ULONG_PTR
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -39,39 +52,101 @@ class KEYBDINPUT(ctypes.Structure):
         ("wScan", _WORD),
         ("dwFlags", _DWORD),
         ("time", _DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
+        ("dwExtraInfo", _PTR),
     ]
 
 
+class MOUSEINPUT(ctypes.Structure):
+    """يجب أن يكون في الحزوة — بل هو الأطول (32 بايت) فيتحدد به حجم `INPUT`."""
+
+    _fields_ = [
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", _DWORD),
+        ("dwFlags", _DWORD),
+        ("time", _DWORD),
+        ("dwExtraInfo", _PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", _DWORD), ("wParamL", _WORD), ("wParamH", _WORD)]
+
+
 class _INPUTUNION(ctypes.Union):
-    _fields_ = [("ki", KEYBDINPUT)]
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
 
 
 class INPUT(ctypes.Structure):
-    """مطابقة `tagINPUT` في ويندوز — الحزوة بمحاذاة 8 بايت على x64."""
+    """مطابقة `tagINPUT` في ويندوز — 40 بايت على x64 (4 + محاذاة 8 + حزوة 32)."""
 
     _fields_ = [("type", _DWORD), ("union", _INPUTUNION)]
 
 
+# تحقّق ثابت عند الاستيراد: لو لم يتحقق هنا ارتدّ الإرسال بصمت لاحقًا
+# (x64 → 40 بايت، x86 → 28 بايت)
+_EXPECTED = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+assert ctypes.sizeof(INPUT) == _EXPECTED, (
+    f"حجم INPUT غير متوقع: {ctypes.sizeof(INPUT)} (المطلوب {_EXPECTED})"
+)
+
+_U: Any = None
+
+
 def _user32():
     """`user32` مع أنواع صريحة — تُضبط مرّة واحدة (بدونها يُقتطع المؤشر)."""
+    global _U
     if not sys.platform.startswith("win"):
         return None
-    u = ctypes.windll.user32
-    if getattr(u, "_mumli_typed", False):
-        return u
-    HWND = ctypes.c_void_p
+    if _U is not None:
+        return _U
+    # use_last_error لنحصل على سبب فشل SendInput الحقيقي
+    u = ctypes.WinDLL("user32", use_last_error=True)
     u.SendInput.argtypes = [_DWORD, ctypes.POINTER(INPUT), ctypes.c_int]
     u.SendInput.restype = _DWORD
     u.GetForegroundWindow.argtypes = []
-    u.GetForegroundWindow.restype = HWND
-    u._mumli_typed = True
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    _U = u
+    print(
+        f"[sendinput] جاهز — sizeof(INPUT)={ctypes.sizeof(INPUT)} "
+        f"(المطلوب {_EXPECTED}) | cbSize يُمرَّر {ctypes.sizeof(INPUT)}",
+        flush=True,
+    )
     return u
 
 
 def supported() -> bool:
     """هل يمكننا الكتابة المباشرة على هذه المنصّة؟"""
     return _user32() is not None
+
+
+def _send(items: list[INPUT], what: str) -> bool:
+    """إرسال مصفوفة أحداث — مع تسجيل سبب أي فشل (لا صمت)."""
+    u = _user32()
+    if u is None or not items:
+        return False
+    arr = (INPUT * len(items))(*items)
+    try:
+        sent = u.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+    except Exception as ex:  # noqa: BLE001
+        print(f"[sendinput] {what}: خطأ {ex}", flush=True)
+        return False
+    if sent != len(items):
+        err = ctypes.get_last_error()
+        print(
+            f"[sendinput] {what}: أُرسل {sent}/{len(items)} — "
+            f"سبب ويندوز={err} (3=وصول مرفوض، 5=غير مصرّح، 87=حجم خاطئ)",
+            flush=True,
+        )
+        return False
+    return True
+
+
+def _key(vk: int, flags: int = 0) -> INPUT:
+    return INPUT(
+        type=INPUT_KEYBOARD,
+        union=_INPUTUNION(ki=KEYBDINPUT(vk, 0, flags, 0, 0)),
+    )
 
 
 def type_text(text: str) -> bool:
@@ -84,23 +159,35 @@ def type_text(text: str) -> bool:
     try:
         for i in range(0, len(clean), _BATCH):
             part = clean[i:i + _BATCH]
-            inputs = []
+            items: list[INPUT] = []
             for ch in part:
                 code = ord(ch)
-                inputs.append(INPUT(
+                items.append(INPUT(
                     type=INPUT_KEYBOARD,
                     union=_INPUTUNION(ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)),
                 ))
-                inputs.append(INPUT(
+                items.append(INPUT(
                     type=INPUT_KEYBOARD,
                     union=_INPUTUNION(
                         ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
                     ),
                 ))
-            arr = (INPUT * len(inputs))(*inputs)
-            sent = u.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
-            if sent != len(inputs):
+            if not _send(items, f"يونيكود[{i}:{i + len(part)}]"):
                 return False
         return True
-    except Exception:  # noqa: BLE001 — أي فشل يعني الانتقال للاحتياطي
+    except Exception as ex:  # noqa: BLE001 — أي فشل يعني الانتقال للاحتياطي
+        print(f"[sendinput] يونيكود خطأ: {ex}", flush=True)
         return False
+
+
+def press_ctrl_v() -> bool:
+    """`Ctrl+V` عبر أحداث مفتاحية (للاحتياطي) — بلا pynput وبلا احتمال خطأ."""
+    if _user32() is None:
+        return False
+    items = [
+        _key(VK_CONTROL),
+        _key(VK_V),
+        _key(VK_V, KEYEVENTF_KEYUP),
+        _key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ]
+    return _send(items, "Ctrl+V")

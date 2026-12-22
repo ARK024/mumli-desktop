@@ -46,7 +46,7 @@ if TARGET == "windows":
 HIDDEN = [
     "app", "app.asr", "app.audio", "app.focus", "app.insert",
     "app.sendinput",
-    "av", "sounddevice", "pynput", "pynput.keyboard", "pyperclip",
+    "av", "sounddevice", "pyperclip",
     "numpy", "numpy.core._methods",
 ]
 
