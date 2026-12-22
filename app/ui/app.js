@@ -38,6 +38,7 @@ if (!window.pywebview) {
       live_state: async () => ({ active: true, committed: "مرحبا بكم في برنامج مملي ", partial: "للكمبيوتر", seconds: 5, error: null }),
       live_stop: async () => ({ active: false, committed: "مرحبا بكم في برنامج مملي للكمبيوتر", partial: "", seconds: 0, error: null }),
       live_clear: async () => true,
+      vk_first_run: async () => false,
       vk_state: async () => ({
         active: false, committed: "", partial: "", seconds: 0, typed: 0,
         mode: "dictate", cmd: "", warn: "", target_title: "", has_target: false, error: null,
@@ -286,5 +287,7 @@ whenReady(async () => {
         sel.appendChild(o);
       });
     }
+    /* اللغة المحفوظة من التشغيل السابق */
+    if (info.lang) $("lang").value = info.lang;
   } catch {}
 });

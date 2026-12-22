@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import sys
@@ -45,6 +46,25 @@ def base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return ROOT
+
+
+def _load_settings() -> dict[str, Any]:
+    """إعدادات محفوظة (اللغة ووضع الزر…) — تبقى بعد إعادة التشغيل."""
+    try:
+        data = json.loads((base_dir() / "settings.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 — أول تشغيل أو ملف تالف: الافتراضيات
+        return {}
+
+
+def _save_settings(patch: dict[str, Any]) -> None:
+    try:
+        path = base_dir() / "settings.json"
+        data = _load_settings()
+        data.update(patch)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001 — مجلد غير قابل للكتابة: نتجاهل بهدوء
+        pass
 
 
 def resource_dir() -> Path:
@@ -355,7 +375,9 @@ class Api:
         self._job_lock = threading.Lock()
         self._cancel = threading.Event()
         self._sim_audio: np.ndarray | None = None  # وضع الاختبار: بثّ من ملف بدل المايك
-        self.current_lang = "ar"
+        settings = _load_settings()
+        lang = settings.get("lang")
+        self.current_lang = lang if lang in LANG_MODELS else "ar"
         self._fg: Any = None  # هدف الكتابة (التطبيق الذي كان مركّزًا عند النقر)
         self._vk_error: str | None = None
         # متتبِّع النافئة النشطة: هدف احتياطي إن استحوذ الزر على التركيز
@@ -371,7 +393,8 @@ class Api:
         self._typed_text = ""  # نص كتبناه فعلًا (لمقارنته بالنص المُحسَّن عند الإيقاف)
         self._focus_warned = False
         # --- وضع الزر: إملاء نصّي أو أوامر صوتية ---
-        self._mode = "dictate"  # "dictate" | "command"
+        mode = settings.get("mode")
+        self._mode = mode if mode in ("dictate", "command", "code") else "dictate"
         self._cmd_buf = ""      # ما سُمع مؤخرًا في وضع الأوامر (طابور مطابقة)
         self._cmd_timer: threading.Timer | None = None
         self._cmd_show: str = ""   # الأمر المعروض على اللوحة قبل التنفيذ
@@ -385,6 +408,7 @@ class Api:
     def set_lang(self, lang: str) -> bool:
         if lang in LANG_MODELS:
             self.current_lang = lang
+            _save_settings({"lang": lang})
             return True
         return False
 
@@ -395,6 +419,8 @@ class Api:
         return {
             "languages": [{"code": k, "label": v} for k, v in LANG_LABELS.items()],
             "models_dir": str(self.engines.models_dir),
+            "lang": self.current_lang,
+            "mode": self._mode,
         }
 
     def pick_file(self) -> str | None:
@@ -533,7 +559,7 @@ class Api:
             try:
                 ov.show()
                 focus.make_noactivate_by_title(OVERLAY_TITLE)  # بعد الإظهار
-                self._resize_overlay(340, 130)
+                self._resize_overlay(340, 146)
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] فشل إظهار/تغيير نافئة الزر: {ex}", flush=True)
 
@@ -765,7 +791,7 @@ class Api:
         if text:
             self._write(text, focus, insert)
         fg, self._fg = self._fg, None
-        self._resize_overlay(250, 52)
+        self._resize_overlay(250, 72)
         print(
             f"[vk] إيقاف: كُتب {self._typed} حرف | هدف={fg!r} | "
             f"محرَّر={len(st.get('committed') or '')} حرف | خطأ={st.get('error')!r}",
@@ -811,7 +837,7 @@ class Api:
         self._stop_writer()
         self.live.drain_new_text()  # نُفرّغ حتى لا يكتبه الخيط التالي
         self._fg = None
-        self._resize_overlay(250, 52)
+        self._resize_overlay(250, 72)
         print("[vk] إلغاء الإملاء", flush=True)
         return st
 
@@ -841,9 +867,17 @@ class Api:
             self._mode = mode
             self._cmd_buf = ""
             self._cancel_pending_command()
+            _save_settings({"mode": mode})
             label = {"code": "⌨️ كود", "command": "🎛️ أوامر"}.get(mode, "✍️ إملاء")
             print(f"[vk] الوضع: {label}", flush=True)
         return self.vk_state()
+
+    def vk_first_run(self) -> bool:
+        """إشارة أول تشغيل: تظهر مرة واحدة فوق الزر ثم تُخفى للأبد."""
+        if _load_settings().get("seen"):
+            return False
+        _save_settings({"seen": True})
+        return True
 
     def _live_warning(self) -> str:
         """تحذير على اللوحة: تأخر المعالجة أو صوت مفقود — سبب انخفاض الدقة."""
@@ -964,7 +998,7 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     # frameless لشكل «أيقونة». easy_drag يتيح السحب بالضغط والتحريك، والنقرة
     # البلاحركة تصل الصفحة فتعمل (لأنه لا يمنع انتشار الحدث).
     sw, sh = _screen_size()
-    pill_w, pill_h = 250, 52
+    pill_w, pill_h = 250, 72
     overlay = webview.create_window(
         OVERLAY_TITLE,
         url=(resource_dir() / "app" / "ui" / "vk.html").as_uri(),

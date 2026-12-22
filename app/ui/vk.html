@@ -44,17 +44,28 @@
   @keyframes blink { 50% { opacity: .25; } }
   .spacer { flex: 1 1 auto; min-width: 4px; }
 
-  /* مفتاحا الوضع: ✍️ إملاء · 🎛️ أوامر */
-  .modes { display: flex; gap: 4px; flex: none; }
+  /* مفتاحا الوضع: ✍️ إملاء · 🎛️ أوامر — أهداف لمس كبيرة (32px) */
+  .modes { display: flex; gap: 5px; flex: none; }
   .mbtn {
-    width: 26px; height: 26px; padding: 0;
-    border: 1px solid #2a2f3a; border-radius: 8px;
+    width: 32px; height: 32px; padding: 0;
+    border: 1px solid #2a2f3a; border-radius: 9px;
     background: #1e222b; color: #8b93a3;
-    font-size: 13px; line-height: 1; cursor: pointer;
+    font-size: 15px; line-height: 1; cursor: pointer;
     display: flex; align-items: center; justify-content: center;
   }
   .mbtn.on { background: #24304a; border-color: #7cc4ff; color: #7cc4ff; }
   .mbtn:hover { border-color: #4a5568; }
+
+  /* شرح ظاهر أسفل الصف — بلا hover ولا title (يُرى فورًا) */
+  .sub {
+    display: none;
+    flex: none;
+    padding: 2px 10px 5px;
+    font-size: 10.5px; color: #8b93a3;
+    text-align: center;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  body.idle .sub { display: block; }
 
   .cnt {
     direction: ltr; flex: none;
@@ -76,17 +87,16 @@
   }
   body.active .panel { display: flex; }
 
-  /* بادج الأمر — يظهر قبل التنفيذ دون أن يأخذ مساحة النص */
+  /* بادج الأمر — صفّ مستقل أعلى اللوح (لا يغطّي النص) */
   .cmd {
-    position: absolute;
-    top: -2px; left: 50%; transform: translateX(-50%);
+    flex: none;
+    margin: 0 auto 3px;
     background: #24304a; border: 1px solid #7cc4ff; color: #9fd0ff;
     font-size: 12px; font-weight: 600;
     border-radius: 999px; padding: 2px 12px;
-    white-space: nowrap; max-width: 92%;
+    white-space: nowrap; max-width: 100%;
     overflow: hidden; text-overflow: ellipsis;
     display: none;
-    z-index: 2;
   }
   .cmd.show { display: block; }
 
@@ -99,7 +109,6 @@
     overflow-y: auto;
     word-break: break-word;
     min-height: 0;
-    padding-top: 18px;  /* مساحة لبادج الأمر */
   }
   .text .partial { color: #7cc4ff; opacity: .85; }
   .placeholder { color: #6b7383; font-size: 12px; }
@@ -111,6 +120,20 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .foot.warn { color: #ffb454; font-weight: 600; }
+
+  /* إشارة أول تشغيل — تظهر مرة واحدة فوق الزر ثم تختفي للأبد */
+  .tip {
+    position: absolute; inset: 0;
+    display: none;
+    align-items: center; justify-content: center; text-align: center;
+    background: #24304a; color: #9fd0ff;
+    font-size: 12px; font-weight: 600; line-height: 1.6;
+    padding: 6px 12px;
+    border-radius: 13px;
+    z-index: 9;
+    cursor: pointer;
+  }
+  body.tip .tip { display: flex; }
 </style>
 </head>
 <body class="idle">
@@ -127,11 +150,15 @@
     <span class="cnt" id="count">0</span>
   </div>
 
+  <div class="sub" id="sub">✍️ يكتب كلامك في أي تطبيق</div>
+
   <div class="panel">
     <div class="cmd" id="cmd"></div>
     <div class="text" id="text"><span class="placeholder">يظهر النص أثناء الكلام…</span></div>
     <div class="foot" id="foot">يُكتب مباشرة في التطبيق · اضغط الزر مرة أخرى للإيقاف</div>
   </div>
+
+  <div class="tip" id="tip">👇 اضغط هنا وابدأ الكلام<br>✍️ يكتب · 🎛️ أوامر · ⌨️ كود</div>
 
 <script>
 "use strict";
@@ -148,6 +175,13 @@ const LABELS = {
   code: ["اضغط للكود", "جارٍ الكود… اضغط للإيقاف"],
 };
 
+/* شرح ظاهر أسفل الزر (خامل) — بلا hover */
+const SUBS = {
+  dictate: "✍️ يكتب كلامك في أي تطبيق",
+  command: "🎛️ أوامر صوتية: امسح · نسخ · سطر جديد",
+  code: "⌨️ كود إنجليزي: رموز · مفاتيح · أوامر المحرّر",
+};
+
 function whenReady(cb) {
   if (window.pywebview && window.pywebview.api) cb();
   else window.addEventListener("pywebviewready", cb, { once: true });
@@ -156,10 +190,12 @@ function whenReady(cb) {
 function render(st) {
   const active = !!st.active;
   const mode = ["dictate", "command", "code"].includes(st.mode) ? st.mode : "dictate";
-  document.body.className = active ? "active" : "idle";
+  document.body.classList.toggle("active", active);
+  document.body.classList.toggle("idle", !active);  // لا نمسح فئة tip الإشارة
 
   const labels = LABELS[mode];
   $("label").textContent = active ? labels[1] : labels[0];
+  $("sub").textContent = SUBS[mode];
 
   $("count").textContent = String(st.typed || 0);
   for (const m of ["dictate", "command", "code"]) {
@@ -205,7 +241,19 @@ function render(st) {
 }
 
 let busy = false;
-whenReady(() => {
+whenReady(async () => {
+  // إشارة أول تشغيل — تظهر مرة واحدة فقط ثم تُحفظ في settings.json
+  try {
+    if (await api().vk_first_run()) {
+      document.body.classList.add("tip");
+      setTimeout(() => document.body.classList.remove("tip"), 9000);
+      $("tip").onclick = (ev) => {
+        ev.stopPropagation();
+        document.body.classList.remove("tip");
+      };
+    }
+  } catch {}
+
   setInterval(async () => {
     try { render(await api().vk_state()); } catch {}
   }, 250);

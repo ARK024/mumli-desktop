@@ -71,17 +71,21 @@
 
   <!-- ==================== إملاء مباشر ==================== -->
   <section id="tab-live" hidden>
-    <div class="live-controls">
-      <button id="mic" class="mic">🎙️ ابدأ الإملاء</button>
-      <div id="live-timer" class="timer" hidden>00:00</div>
-      <span id="live-target" class="live-target">🎯 نفس الزر العائم — النص يُكتب في التطبيق المركّز</span>
+    <div class="card">
+      <h2>🎙️ إملاء مباشر — يكتب في أي تطبيق</h2>
+      <p class="hint">هذا هو <b>نفس زر المايك العائم</b> أسفل يمين الشاشة: اضغط أيًّا منهما — ويُكتب النص مباشرة في التطبيق الذي تركّز عليه، وتظهر نسخة هنا للمتابعة.</p>
+      <div class="live-controls">
+        <button id="mic" class="mic">🎙️ ابدأ الإملاء</button>
+        <div id="live-timer" class="timer" hidden>00:00</div>
+        <span id="live-target" class="live-target">🎯 يُكتب في: —</span>
+      </div>
     </div>
 
     <div class="card live-text">
       <div id="live-output" class="live-output">
         <span id="live-committed"></span><span id="live-partial" class="partial"></span>
       </div>
-      <p id="live-placeholder" class="placeholder">اضغط المايك — أو الزر العائم أسفل يمين الشاشة — ويُكتب النص في التطبيق المركّز، وتظهر نسخة هنا للمتابعة.</p>
+      <p id="live-placeholder" class="placeholder">اضغط المايك — يُكتب النص في التطبيق المركّز، وتظهر نسخة هنا للمتابعة.</p>
       <div class="actions">
         <button id="live-copy" class="primary">📋 نسخ النص</button>
         <button id="live-clear" class="ghost">🧹 مسح</button>
