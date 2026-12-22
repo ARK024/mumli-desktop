@@ -55,7 +55,7 @@ class EngineCache:
     def __init__(self, models_dir: Path, lib_path: Path | None = None, threads: int = 0):
         self.models_dir = models_dir
         self.lib_path = lib_path
-        self.threads = threads or max(1, min(4, (os_cpu_count() or 2) // 2))
+        self.threads = threads or default_threads()
         self._engines: dict[str, Engine] = {}
         self._lock = threading.Lock()
 
@@ -87,6 +87,30 @@ def os_cpu_count() -> int | None:
     import os
 
     return os.cpu_count()
+
+
+def default_threads() -> int:
+    """عدد خيوط المحرّك الافتراضي — يُتجاوز بمتغيّر البيئة `MUMLI_THREADS`.
+
+    كان `cpu ÷ 2` (لترك نصف الأنوية للواجهة والنظام)، لكن على جهاز بمعالجين
+    منطقيين يعطي ذلك **خيطًا واحدًا** فقط فيُهدر نصف الجهاز قِيس على أجهزة
+    2 أنوية: `2 ÷ 2 = 1`. القاعدة الآن:
+
+    - ≤ 3 أنوية منطقية: نستخدمها كلها (الجهاز الصغير لا يحتمل الهدر).
+    - ≥ 4: نترك نصفها — فالأداء يتراجع بعد ذلك الحد فعلًا
+      (قِيس: على صندوق 4 أنوية كان 4 خيوط أبطأ قليلًا من 2).
+
+    `MUMLI_THREADS` للقياس اليدوي دون إعادة بناء، مثلًا:
+    `MUMLI_THREADS=2 Mumli.exe --transcribe file.mp3`
+    """
+    env = os.environ.get("MUMLI_THREADS", "").strip()
+    if env:
+        try:
+            return max(1, min(16, int(env)))
+        except ValueError:
+            pass
+    n = os.cpu_count() or 2
+    return n if n <= 3 else max(2, n // 2)
 
 
 # --------------------------------------------------------------------------- #
