@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.asr import Engine, default_beam, words_to_text  # noqa: E402
+from app.asr import Engine, default_beam, resolve_langs, words_to_text  # noqa: E402
 from app.audio import load_audio  # noqa: E402
 
 SAMPLE_RATE = 16000
@@ -141,7 +141,7 @@ class LiveDictation:
         self._lang = lang
         self.committed, self.partial, self.error = [], [], None
         engine = self.engines.get(lang)
-        self._session = engine.create_session(langs=None)
+        self._session = engine.create_session(langs=resolve_langs(self._lang))
         self._queue = queue.Queue(maxsize=100)
         self.active = True
         self.started_at = time.time()
@@ -364,7 +364,7 @@ class Api:
                     last["p"] = p
                     self._state["progress"] = round(p, 3)
 
-            text = engine.transcribe(pcm, progress=on_progress)
+            text = engine.transcribe(pcm, langs=resolve_langs(lang), progress=on_progress)
             self._state = {"phase": "done", "progress": 1.0, "text": text, "error": None,
                            "file": path, "duration": round(duration, 1)}
         except JobCancelled:
@@ -702,7 +702,8 @@ def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None,
         engines = EngineCache(models_dir, lib_path)
         print(f"الملف: {path}\nاللغة: {lang}", flush=True)
         print(f"النظام: {os.cpu_count()} منطقي | خيوط المحرّك: {engines.threads} | "
-              f"beam={default_beam()} | SIMD: {_simd_info()}", flush=True)
+              f"beam={default_beam()} | langs={resolve_langs(lang) or 'auto'} | "
+              f"SIMD: {_simd_info()}", flush=True)
         t0 = time.time()
         pcm = load_audio(path)
         if max_seconds and pcm.size > int(SAMPLE_RATE * max_seconds):
@@ -715,7 +716,7 @@ def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None,
         def _pct(p: float) -> None:
             print(f"\r{int(p * 100):3d}%", end="", flush=True)
 
-        text = engine.transcribe(pcm, progress=_pct)
+        text = engine.transcribe(pcm, langs=resolve_langs(lang), progress=_pct)
         took = time.time() - t0
         print(f"\n({took:.2f}s) | معامل السرعة {took / max(0.001, dur):.2f}x "
               f"(1.00x = الزمن الحقيقي)\n\n{text}", flush=True)

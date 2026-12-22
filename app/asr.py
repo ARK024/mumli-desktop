@@ -55,6 +55,27 @@ def default_beam() -> int:
     return 1
 
 
+def resolve_langs(lang: str) -> str | None:
+    """اللغات التي يفحصها المحرّك — تُحدَّد بدل `None` (كل لغات النموذج).
+
+    من توثيق tinyasr: مع `NULL` يمرّر المحرّك **كل لغات النموذج**، ومع عدة
+    لغات «يعمل تمرير السياق الكامل في كلٍّ منها ويأخذ الأثبت — أي بضع أضعاف
+    الكلفة». نموذج `ar.tzf` يحوي **12 لغة** (ar + 11 لهجة):
+
+        langs=None → 2.21 ث     langs='ar' → 0.35 ث     (6.3x، النص مطابق)
+
+    الافتراضي إذن لغة الطلب وحدها. لاستعادة الكشف التلقائي بين اللهجات
+    (أبطأ بـ6–12 مرة): `MUMLI_LANGS=auto`، أو قائمة صريحة مثل
+    `MUMLI_LANGS=ar,ar-EG`.
+    """
+    env = os.environ.get("MUMLI_LANGS", "").strip()
+    if env:
+        if env.lower() in ("auto", "all", "*"):
+            return None          # كل لغات النموذج — أدقّ للهجات، أبطأ كثيرًا
+        return env
+    return lang
+
+
 def _find_library(explicit: str | os.PathLike[str] | None = None) -> str:
     if explicit:
         p = Path(explicit)
