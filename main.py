@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.asr import Engine, words_to_text  # noqa: E402
+from app.asr import Engine, default_beam, words_to_text  # noqa: E402
 from app.audio import load_audio  # noqa: E402
 
 SAMPLE_RATE = 16000
@@ -141,7 +141,7 @@ class LiveDictation:
         self._lang = lang
         self.committed, self.partial, self.error = [], [], None
         engine = self.engines.get(lang)
-        self._session = engine.create_session(langs=None, beam=0)
+        self._session = engine.create_session(langs=None)
         self._queue = queue.Queue(maxsize=100)
         self.active = True
         self.started_at = time.time()
@@ -702,7 +702,7 @@ def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None,
         engines = EngineCache(models_dir, lib_path)
         print(f"الملف: {path}\nاللغة: {lang}", flush=True)
         print(f"النظام: {os.cpu_count()} منطقي | خيوط المحرّك: {engines.threads} | "
-              f"SIMD: {_simd_info()}", flush=True)
+              f"beam={default_beam()} | SIMD: {_simd_info()}", flush=True)
         t0 = time.time()
         pcm = load_audio(path)
         if max_seconds and pcm.size > int(SAMPLE_RATE * max_seconds):

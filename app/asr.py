@@ -34,6 +34,27 @@ class TinyASRError(RuntimeError):
     """فشل في تحميل المحرّك أو النموذج."""
 
 
+def default_beam() -> int:
+    """عرض حزمة التفريغ — يُضبط بمتغيّر البيئة `MUMLI_BEAM`.
+
+    في واجهة tinyasr يعني `beam=0` **الافتراضي أي عرض 4** (لا يعني «بلا
+    حزمة»)، و`beam=1` هو الجشِع (greedy) الأسرع. القياس على عيّنة:
+
+        beam=0 → 3.82 ث     beam=1 → 2.28 ث     (1.6x أسرع، النص مطابق)
+
+    نبدأ بالجشِع لأن البث المباشر يلتزم به أصلًا («streaming text is always
+    greedy»)، فيتطابق سلوك الملف مع سلوك الإملاء. من يلاحظ خطأً في التفريغ
+    يعيد الحزمة الأصلية بـ `MUMLI_BEAM=0` (المعادل لـ4) أو `MUMLI_BEAM=4`.
+    """
+    env = os.environ.get("MUMLI_BEAM", "").strip()
+    if env:
+        try:
+            return max(0, min(8, int(env)))
+        except ValueError:
+            pass
+    return 1
+
+
 def _find_library(explicit: str | os.PathLike[str] | None = None) -> str:
     if explicit:
         p = Path(explicit)
@@ -196,11 +217,13 @@ class Engine:
         self,
         pcm: np.ndarray,
         langs: str | None = None,
-        beam: int = 0,
+        beam: int | None = None,
         chunk_seconds: float = 30.0,
         progress: Callable[[float], None] | None = None,
     ) -> str:
         """تفريغ مقطع صوتي كامل (float32 16kHz mono) إلى نص."""
+        if beam is None:
+            beam = default_beam()
         pcm = _as_float32_mono(pcm)
         with self._lock:
             f = self._lib.tinyasr_file_new(
@@ -235,8 +258,10 @@ class Engine:
     # --------------------------- البث المباشر -------------------------- #
     def create_session(
         self, langs: str | None = None, start_lang: str | None = None,
-        beam: int = 0, low_cpu: int = 0,
+        beam: int | None = None, low_cpu: int = 0,
     ) -> Session:
+        if beam is None:
+            beam = default_beam()
         with self._lock:
             h = self._lib.tinyasr_session_new(
                 ctypes.c_void_p(self._h), _c(langs), _c(start_lang),
