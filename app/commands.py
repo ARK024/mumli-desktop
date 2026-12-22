@@ -85,25 +85,96 @@ COMMANDS: list[tuple[str, list[str], list[str]]] = [
     ("🔁 تطبيق آخر", ["تطبيق آخر", "بدّل", "تبديل", "التطبيق الآخر"], ["@alt+tab"]),
 ]
 
+# --- جدول وضع الكود (إنجليزي — الجلسة تُشغَّل بـ`en`) --------------------- #
+# مطابقة تامة فقط (انظر `match`) — الأسماء تُكتب فعلًا في المحرّر.
+CODE: list[tuple[str, list[str], list[str]]] = [
+    # --- رموز (تُكتب يونيكود — لا تخطيط لوحة المفاتيح) --- #
+    ("؛ فاصلة منقوطة", ["semicolon", "semi colon"], [";"]),
+    (": نقطتان", ["colon"], [":"]),
+    ("، فاصلة", ["comma"], [","]),
+    (". نقطة", ["period", "dot"], ["."]),
+    ("{ قوس مفتوح", ["open brace", "left brace", "curly open"], ["{"]),
+    ("} قوس مغلق", ["close brace", "right brace", "curly close"], ["}"]),
+    ("( قوس فتح", ["open paren", "left paren"], ["("]),
+    (" ) قوس إغلاق", ["close paren", "right paren"], [")"]),
+    ("[ قوس معقوف فتح", ["open bracket", "left bracket"], ["["]),
+    ("] قوس معقوف إغلاق", ["close bracket", "right bracket"], ["]"]),
+    ("→ سهم", ["arrow", "dash arrow", "hyphen arrow"], ["->"]),
+    ("⇒ سهم مزدوج", ["fat arrow", "arrow equals", "equals arrow"], ["=>"]),
+    ("= يساوي", ["equals", "equal sign"], ["="]),
+    ("_ شرطة سفلية", ["underscore"], ["_"]),
+    ('" علامة اقتباس', ["double quote", "quote"], ['"']),
+    ("' اقتباس مفرد", ["single quote"], ["'"]),
+    ("/ شرطة مائل", ["slash", "forward slash"], ["/"]),
+    ("\\ شرطة عكسية", ["backslash"], ["\\"]),
+    ("+ زائد", ["plus"], ["+"]),
+    ("- ناقص", ["minus", "dash", "hyphen"], ["-"]),
+    ("* نجمة", ["star", "asterisk", "times"], ["*"]),
+    ("& et", ["ampersand"], ["&"]),
+    ("| خط", ["pipe", "vertical bar"], ["|"]),
+    ("$ دولار", ["dollar", "dollar sign"], ["$"]),
+    ("# مربع", ["hash", "pound", "number sign"], ["#"]),
+    ("@ شروطة", ["at sign", "at"], ["@"]),
+    ("؟ استفهام", ["question mark"], ["?"]),
+    ("! تعجب", ["exclamation", "exclamation mark", "bang"], ["!"]),
+    ("% نسبة", ["percent"], ["%"]),
+    ("~ موجة", ["tilde"], ["~"]),
 
-def match(heard: str) -> tuple[str, list[str]] | None:
-    """يُطابق ما سُمع بجدول الأوامر. يُرجع (الاسم المعروض، الإجراءات) أو None."""
+    # --- تحرير ومفاتيح --- #
+    ("⏎ سطر جديد", ["new line", "newline", "enter", "line break"], ["@enter"]),
+    ("␣ مسافة", ["space"], [" "]),
+    ("⇥ تبويب", ["tab"], ["@tab"]),
+    ("↩ تراجع", ["undo"], ["@ctrl+z"]),
+    ("↪ إعادة", ["redo"], ["@ctrl+y"]),
+    ("⧉ نسخ", ["copy"], ["@ctrl+c"]),
+    ("📥 لصق", ["paste"], ["@ctrl+v"]),
+    ("✂ قطع", ["cut"], ["@ctrl+x"]),
+    ("⌫ امسح كلمة", ["delete word", "backspace word"], ["@ctrl+backspace"]),
+    ("⌫ امسح سطر", ["delete line"], ["@ctrl+shift+k"]),
+    ("⬚ تحديد الكل", ["select all"], ["@ctrl+a"]),
+    ("↩ ارجع لفوق", ["previous line", "line up"], ["@up"]),
+
+    # --- أوامر المحرر --- #
+    ("💾 حفظ", ["save"], ["@ctrl+s"]),
+    ("🔍 بحث", ["find"], ["@ctrl+f"]),
+    ("🔁 استبدال", ["replace"], ["@ctrl+h"]),
+    ("📍 اذهب لسطر", ["go to line", "jump to line"], ["@ctrl+g"]),
+    ("✨ أكمل", ["complete", "accept", "suggestion"], ["@tab"]),
+    ("💡 اقتراح", ["suggest", "autocomplete", "intellisense"], ["@ctrl+space"]),
+    ("▶ شغّل", ["run"], ["@f5"]),
+    ("🆕 تبويب جديد", ["new tab"], ["@ctrl+t"]),
+    ("❎ إغلاق تبويب", ["close tab"], ["@ctrl+w"]),
+    ("🔁 تبويب التالي", ["next tab"], ["@ctrl+tab"]),
+    ("💬 تعليق", ["comment", "toggle comment"], ["@ctrl+/"]),
+]
+
+
+def match(heard: str, mode: str = "command") -> tuple[str, list[str]] | None:
+    """يُطابق ما سُمع بجدول الأوامر. يُرجع (الاسم المعروض، الإجراءات) أو None.
+
+    `mode="command"` → الجدول العربي (يُطابق على تتابع النص: «تمام انسخ»).
+    `mode="code"`    → جدول الكود الإنجليزي **مطابقة تامة فقط** — لأن النص في
+    وضع الكود يُكتب فعلًا، فمطابقة التتابع («...save») كانت تنفّذ أمرًا في
+    وسط جملة مكتوبة مثل `x = run`.
+    """
     buf = normalize(heard)
     if not buf:
         return None
+    table = CODE if mode == "code" else COMMANDS
+    endswith_ok = mode != "code"
 
-    # 1) مطابقة كاملة — النص كله هو الأمر، أو ينتهي عليه (كلام قبله)
-    for label, aliases, actions in COMMANDS:
+    # 1) مطابقة كاملة — النص كله هو الأمر، أو (في وضع الأوامر) ينتهي عليه
+    for label, aliases, actions in table:
         for alias in aliases:
             na = normalize(alias)
             if not na:
                 continue
-            if buf == na or buf.endswith(" " + na):
+            if buf == na or (endswith_ok and buf.endswith(" " + na)):
                 return label, actions
 
     # 2) مطابقة قريبة — للمقطع نفسه فقط (طول قريب + مسافة ≤ 1)
     best: tuple[int, int, str, list[str]] | None = None
-    for label, aliases, actions in COMMANDS:
+    for label, aliases, actions in table:
         for alias in aliases:
             na = normalize(alias)
             if not na or abs(len(buf) - len(na)) > 1:

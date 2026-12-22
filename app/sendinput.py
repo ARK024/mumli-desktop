@@ -204,6 +204,11 @@ VK: dict[str, int] = {
     "a": 0x41, "c": 0x43, "t": 0x54, "v": VK_V, "w": 0x57,
     "x": 0x58, "y": 0x59, "z": 0x5A, "r": 0x52, "s": 0x53,
 }
+# بقية الحروف اللاتينية + رموز تخطيط US (لأوامر وضع الكود)
+for _ch in "abcdefghijklmnopqrstuvwxyz":
+    VK.setdefault(_ch, ord(_ch.upper()))
+VK.update({"/": 0xBF, ";": 0xBA, "=": 0xBB, ",": 0xBC, ".": 0xBE,
+           "-": 0xBD, "'": 0xDE, "`": 0xC0, "\\": 0xDC, "[": 0xDB, "]": 0xDD})
 
 
 def send_chord(keys: list[str]) -> bool:

@@ -376,6 +376,7 @@ class Api:
         self._cmd_timer: threading.Timer | None = None
         self._cmd_show: str = ""   # الأمر المعروض على اللوحة قبل التنفيذ
         self._cmd_until = 0.0      # متى يختفي العرض
+        self._cmd_pending: str = ""  # نص أمر معلّق: يُكتب إن ألغاه كلام متابَع
         self._lag_warned = False
         self._state: dict[str, Any] = {"phase": "idle", "progress": 0.0, "text": "", "error": None}
 
@@ -510,9 +511,12 @@ class Api:
         self._discard_writes = False
         self._lag_warned = False
         self._cmd_buf = ""
+        self._cmd_pending = ""
         self._vk_error = None
 
-        st = self.live_start(self.current_lang)
+        # وضع الكود يعمل بالإنجليزية (جدول رموزه ومفاتيحه إنجليزية)
+        lang = "en" if self._mode == "code" else self.current_lang
+        st = self.live_start(lang)
         if st.get("error") or not st.get("active"):
             self._fg = None
             self._vk_error = st.get("error") or "تعذّر بدء الإملاء"
@@ -597,6 +601,7 @@ class Api:
             if self._cmd_show:
                 print("[cmd] أُلغي الأمر المعلّق قبل التنفيذ", flush=True)
             self._cmd_show, self._cmd_until = "", 0.0
+            self._cmd_pending = ""
 
     def _command(self, text: str, dest: Any) -> None:
         """وضع الأوامر: مطابقة بجدول مغلق + عرض 400ms + تنفيذ."""
@@ -666,12 +671,64 @@ class Api:
                 # وضع الأوامر: لا نكتب النص بل نُطابقه بجدول الأوامر
                 self._command(text, dest)
                 return
-            if insert.write(text):
-                self._typed += len(text)
-                self._typed_text += text
-                print(f"[vk] كُتب ({self._typed}) في {dest!r}: {text.strip()[:60]}", flush=True)
-            else:
-                print("[vk] فشلت الكتابة:", text[:40], flush=True)
+            if self._mode == "code":
+                # وضع الكود: يُطابق ثم يُكتب ما لم يُطابق (الإملاء يستمر)
+                self._code_write(text, dest, focus, insert)
+                return
+            self._write_text(text, dest, insert)
+
+    def _write_text(self, text: str, dest: Any, insert: Any) -> None:
+        """كتابة حرفية في الهدف — مشترك بين وضعَي الإملاء والكود."""
+        if insert.write(text):
+            self._typed += len(text)
+            self._typed_text += text
+            print(f"[vk] كُتب ({self._typed}) في {dest!r}: {text.strip()[:60]}", flush=True)
+        else:
+            print("[vk] فشلت الكتابة:", text[:40], flush=True)
+
+    def _code_write(self, text: str, dest: Any, focus: Any, insert: Any) -> None:
+        """وضع الكود: مطابقة بجدول الإنجليزي + **مؤقّت الإلغاء بالكلام المتابَع**.
+
+        المطابقة التامة قد تصطدم بجُمل مكتوبة (قول «run» وحدها قد تكون
+        معرّفًا لا أمر تشغيل). لذا: إن جاء كلام جديد قبل نافذة الـ400ms
+        فمعناه كان إملاءً — نُلغي الأمر ونكتب النصَين. والأمر الحقيقي يُنفَّذ
+        عند الصمت (كما يعمل أي صانع أوامر).
+        """
+        from app import commands
+
+        if self._cmd_timer is not None:
+            # كلام متابَع أثناء أمر معلّق → كان إملاءً، لا أمرًا
+            self._cancel_pending_command_timer_only()
+            pending, self._cmd_pending = self._cmd_pending, ""
+            self._cmd_show, self._cmd_until = "", 0.0
+            print("[cmd] كلام متابَع — أُلغي الأمر المعلّق وكتبه", flush=True)
+            if pending:
+                self._write_text(pending, dest, insert)
+
+        hit = commands.match(text, mode="code")
+        if hit is None:
+            self._write_text(text, dest, insert)
+            return
+
+        label, actions = hit
+        self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب بدل التنفيذ
+        self._cmd_show = f"⌨ {label}"
+        self._cmd_until = time.time() + 0.4
+        print(f"[cmd] أمر كود مطابق: {label} ← {text!r}", flush=True)
+
+        def _go() -> None:
+            self._cmd_timer = None
+            self._cmd_pending = ""
+            if self._discard_writes:
+                return
+            with self._write_lock:
+                ok = commands.execute(actions)
+            print(f"[cmd] تنفيذ {label}: {'✓' if ok else '✗'}", flush=True)
+
+        timer = threading.Timer(0.4, _go)
+        timer.daemon = True
+        self._cmd_timer = timer
+        timer.start()
 
     def vk_paste(self) -> dict[str, Any]:
         """إيقاف الإملاء — يُصرَف آخر ما تبقّى ثم يُطفأ خيط الكتابة."""
@@ -684,7 +741,7 @@ class Api:
         if text:
             self._write(text, focus, insert)
         fg, self._fg = self._fg, None
-        self._resize_overlay(215, 52)
+        self._resize_overlay(250, 52)
         print(
             f"[vk] إيقاف: كُتب {self._typed} حرف | هدف={fg!r} | "
             f"محرَّر={len(st.get('committed') or '')} حرف | خطأ={st.get('error')!r}",
@@ -730,7 +787,7 @@ class Api:
         self._stop_writer()
         self.live.drain_new_text()  # نُفرّغ حتى لا يكتبه الخيط التالي
         self._fg = None
-        self._resize_overlay(215, 52)
+        self._resize_overlay(250, 52)
         print("[vk] إلغاء الإملاء", flush=True)
         return st
 
@@ -746,12 +803,13 @@ class Api:
         return st
 
     def set_mode(self, mode: str) -> dict[str, Any]:
-        """تبديل وضع الزر: إملاء نصّي ✍️ أو أوامر صوتية 🎛️ (المايك نفسه)."""
-        if mode in ("dictate", "command") and mode != self._mode:
+        """تبديل وضع الزر: إملاء ✍️ · أوامر 🎛️ · كود ⌨️ (المايك نفسه)."""
+        if mode in ("dictate", "command", "code") and mode != self._mode:
             self._mode = mode
             self._cmd_buf = ""
             self._cancel_pending_command()
-            print(f"[vk] الوضع: {'🎛️ أوامر' if mode == 'command' else '✍️ إملاء'}", flush=True)
+            label = {"code": "⌨️ كود", "command": "🎛️ أوامر"}.get(mode, "✍️ إملاء")
+            print(f"[vk] الوضع: {label}", flush=True)
         return self.vk_state()
 
     def _live_warning(self) -> str:
@@ -873,7 +931,7 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     # frameless لشكل «أيقونة». easy_drag يتيح السحب بالضغط والتحريك، والنقرة
     # البلاحركة تصل الصفحة فتعمل (لأنه لا يمنع انتشار الحدث).
     sw, sh = _screen_size()
-    pill_w, pill_h = 215, 52
+    pill_w, pill_h = 250, 52
     overlay = webview.create_window(
         OVERLAY_TITLE,
         url=(resource_dir() / "app" / "ui" / "vk.html").as_uri(),
