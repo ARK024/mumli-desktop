@@ -819,6 +819,15 @@ class Api:
         st = self.live.state()
         st["typed"] = self._typed
         st["has_target"] = self._fg is not None
+        # عنوان التطبيق الذي سيُكتب فيه — ليعرضه تبويب الإملاء أيضًا
+        st["target_title"] = ""
+        if self._fg:
+            try:
+                from app import focus
+
+                st["target_title"] = focus.get_title(self._fg) or ""
+            except Exception:  # noqa: BLE001
+                pass
         st["error"] = st.get("error") or self._vk_error
         st["mode"] = self._mode
         now = time.time()

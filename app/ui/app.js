@@ -38,6 +38,14 @@ if (!window.pywebview) {
       live_state: async () => ({ active: true, committed: "مرحبا بكم في برنامج مملي ", partial: "للكمبيوتر", seconds: 5, error: null }),
       live_stop: async () => ({ active: false, committed: "مرحبا بكم في برنامج مملي للكمبيوتر", partial: "", seconds: 0, error: null }),
       live_clear: async () => true,
+      vk_state: async () => ({
+        active: false, committed: "", partial: "", seconds: 0, typed: 0,
+        mode: "dictate", cmd: "", warn: "", target_title: "", has_target: false, error: null,
+      }),
+      vk_toggle: async () => ({
+        active: true, committed: "مرحبا بكم في ", partial: "التجربة", seconds: 3,
+        typed: 12, mode: "dictate", cmd: "", warn: "", target_title: "مفكرة", error: null,
+      }),
       quit: async () => {},
     },
   };
@@ -185,64 +193,70 @@ $("save").onclick = async () => {
 };
 
 /* =========================== الإملاء المباشر =========================== */
-let liveTimer = null;
-let liveStarted = 0;
+/* نفس جلسة الزر العائم: زر واحد يبدأ/يوقف — وهذا التبويب مرآتها وتحكّمها.
+   الحالة تُقرأ من vk_state فلا يهم أيُّ الزرَّين بدأ الجلسة. */
+let micBusy = false;
 let lastCommitted = "";
 
 async function toggleLive() {
-  const btn = $("mic");
+  if (micBusy) return;
+  micBusy = true;
   showError("live-error", null);
-
-  if (btn.classList.contains("recording")) {
-    const st = await api().live_stop();
-    clearInterval(liveTimer);
-    btn.classList.remove("recording");
-    btn.textContent = "🎙️ ابدأ الإملاء";
-    $("live-timer").hidden = true;
-    renderLive(st, true);
-    if (st.error) showError("live-error", st.error);
-    return;
+  try {
+    const st = await api().vk_toggle();
+    if (st && st.error) showError("live-error", st.error);
+  } catch (e) {
+    showError("live-error", "تعذّر التبديل: " + e);
   }
-
-  const st = await api().live_start(currentLang());
-  if (st.error || st.active === false) {
-    showError("live-error", st.error || "تعذّر تشغيل المايك — تأكد من توصيله ومن إعطاء الإذن.");
-    return;
-  }
-  lastCommitted = "";
-  $("live-committed").textContent = "";
-  $("live-partial").textContent = "";
-  $("live-placeholder").hidden = true;
-  btn.classList.add("recording");
-  btn.textContent = "⏹️ إيقاف";
-  $("live-timer").hidden = false;
-  liveStarted = Date.now();
-
-  liveTimer = setInterval(async () => {
-    const el = Math.floor((Date.now() - liveStarted) / 1000);
-    $("live-timer").textContent =
-      String(Math.floor(el / 60)).padStart(2, "0") + ":" + String(el % 60).padStart(2, "0");
-    const s = await api().live_state();
-    renderLive(s, false);
-    if (s.error) showError("live-error", s.error);
-  }, 220);
+  setTimeout(() => { micBusy = false; }, 450);
 }
 
-function renderLive(st, final) {
-  const committed = st.committed || "";
-  /* نعرض الجزء المضاف فقط لتجنّب إعادة كتابة النص كله */
-  if (committed.startsWith(lastCommitted)) {
-    $("live-committed").textContent = committed;
+function fmtClock(sec) {
+  const s = Math.floor(sec || 0);
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+
+function renderLive(st) {
+  const active = !!st.active;
+  const btn = $("mic");
+  btn.classList.toggle("recording", active);
+  btn.textContent = active ? "⏹️ إيقاف" : "🎙️ ابدأ الإملاء";
+  $("live-timer").hidden = !active;
+  if (active) $("live-timer").textContent = fmtClock(st.seconds);
+
+  /* الهدف والعدّاد — يظهران سواء بدأنا من هنا أو من الزر العائم */
+  const tgt = $("live-target");
+  if (active) {
+    let line = st.target_title
+      ? "🎯 يُكتب في: " + st.target_title
+      : "🎯 سيُكتب في أول تطبيق تركّز عليه";
+    if (st.typed) line += " · " + st.typed + " حرف";
+    if (st.warn) line += " · ⚠ " + st.warn;
+    tgt.textContent = line;
+    tgt.className = "live-target" + (st.warn ? " warn" : "");
   } else {
-    $("live-committed").textContent = committed;
+    tgt.textContent = "🎯 نفس الزر العائم — النص يُكتب في التطبيق المركّز";
+    tgt.className = "live-target";
   }
+
+  const committed = st.committed || "";
+  $("live-committed").textContent = committed;
   lastCommitted = committed;
-  $("live-partial").textContent = st.partial ? st.partial : "";
+  $("live-partial").textContent = st.partial || "";
   $("live-placeholder").hidden = !!(committed || st.partial);
-  if (final && (committed || st.partial)) $("live-placeholder").hidden = true;
+  if (st.error) showError("live-error", st.error);
 }
 
 $("mic").onclick = toggleLive;
+
+/* استماع دائم للحالة — الجلسة قد بدأت من الزر العائم في أي لحظة */
+whenReady(() => {
+  setInterval(async () => {
+    let st;
+    try { st = await api().vk_state(); } catch { return; }
+    renderLive(st);
+  }, 300);
+});
 
 $("live-copy").onclick = async () => {
   const txt = $("live-committed").textContent + $("live-partial").textContent;
