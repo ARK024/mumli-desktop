@@ -16,75 +16,85 @@
   body {
     display: flex;
     flex-direction: column;
-    padding: 12px 16px;
     border: 1px solid #2a2f3a;
-    border-radius: 16px;
+    border-radius: 14px;
+    cursor: pointer;
   }
-  .top {
+
+  /* الصف العلوي: هو الزر نفسه — يظهر دائمًا */
+  .row {
     display: flex;
     align-items: center;
-    gap: 10px;
-    margin-bottom: 8px;
+    gap: 9px;
+    padding: 0 14px;
+    height: 50px;
+    flex: 0 0 50px;
   }
+  .mic { font-size: 20px; line-height: 1; }
+  .lbl { font-size: 14px; font-weight: 600; white-space: nowrap; }
   .dot {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: #ff5f57; animation: blink 1.1s infinite;
+    width: 9px; height: 9px; border-radius: 50%; flex: none;
+    background: #3ecf8e;
   }
-  .dot.idle { background: #3ecf8e; animation: none; }
+  body.active .dot { background: #ff5f57; animation: blink 1.1s infinite; }
   @keyframes blink { 50% { opacity: .25; } }
-  .label { font-size: 13px; color: #9aa3b2; }
-  .hotkey {
+  .cnt {
     margin-inline-start: auto;
     direction: ltr;
-    font-size: 12px;
+    font-size: 11.5px;
     color: #7cc4ff;
     background: #1e222b;
     border: 1px solid #2a2f3a;
     border-radius: 8px;
-    padding: 3px 8px;
+    padding: 2px 7px;
+    visibility: hidden;
   }
+  body.active .cnt { visibility: visible; }
+
+  /* اللوح: يظهر فقط أثناء الكلام (النافئة تتّسع عندها) */
+  .panel {
+    flex: 1;
+    display: none;
+    flex-direction: column;
+    padding: 2px 14px 10px;
+    min-height: 0;
+  }
+  body.active .panel { display: flex; }
+
   .text {
     flex: 1;
-    font-size: 19px;
-    line-height: 1.8;
+    font-size: 17px;
+    line-height: 1.75;
     direction: rtl;
     unicode-bidi: plaintext;
     overflow-y: auto;
-    max-height: 96px;
     word-break: break-word;
+    min-height: 0;
   }
   .text .partial { color: #7cc4ff; opacity: .85; }
-  .placeholder { color: #6b7383; font-size: 15px; }
-  .actions { display: flex; gap: 8px; margin-top: 8px; }
-  button {
-    font-family: inherit; font-size: 13px; cursor: pointer;
-    background: #1e222b; color: #e8eaf0;
-    border: 1px solid #2a2f3a; border-radius: 9px;
-    padding: 7px 14px;
+  .placeholder { color: #6b7383; font-size: 14px; }
+  .hint {
+    font-size: 11px; color: #6b7383;
+    margin-top: 6px; text-align: center; flex: none;
   }
-  button:hover { border-color: #4da3ff; }
-  button.stop { background: #ff5f57; border-color: #ff5f57; color: #fff; font-weight: 600; }
-  .hint { font-size: 11.5px; color: #6b7383; margin-top: 6px; }
 </style>
 </head>
-<body>
-  <div class="top">
-    <span id="dot" class="dot"></span>
-    <span id="label" class="label">جارٍ الاستماع…</span>
-    <span class="hotkey">Ctrl + Shift + Space</span>
+<body class="idle">
+  <div class="row" id="toggle">
+    <span class="mic">🎤</span>
+    <span class="dot"></span>
+    <span class="lbl" id="label">اضغط للكلام</span>
+    <span class="cnt" id="count">0</span>
   </div>
-  <div class="text" id="text"><span class="placeholder">ابدأ الكلام — يظهر النص هنا…</span></div>
-  <div class="actions">
-    <button class="stop" id="stop">⏹ إيقاف واللصق</button>
-    <button id="cancel">✖ إلغاء</button>
+  <div class="panel">
+    <div class="text" id="text"><span class="placeholder">يظهر النص أثناء الكلام…</span></div>
+    <div class="hint">يُكتب مباشرة في التطبيق الذي كنت تعمل عليه · اضغط الزر مرة أخرى للإيقاف</div>
   </div>
-  <div class="hint">الصوت يُعالَج داخل جهازك فقط · يُلصق النص في التطبيق الذي كنت تعمل عليه</div>
 
 <script>
 "use strict";
 const api = () => window.pywebview.api;
 const $ = (id) => document.getElementById(id);
-let lastCommitted = "";
 
 function whenReady(cb) {
   if (window.pywebview && window.pywebview.api) cb();
@@ -92,11 +102,24 @@ function whenReady(cb) {
 }
 
 function render(st) {
+  const active = !!st.active;
+  document.body.className = active ? "active" : "idle";
+  $("label").textContent = active ? "جارٍ الكتابة… اضغط للإيقاف" : "اضغط للكلام";
+  $("count").textContent = String(st.typed || 0);
+
+  const box = $("text");
+  if (st.error) {
+    box.innerHTML = "";
+    const e = document.createElement("span");
+    e.className = "placeholder";
+    e.textContent = "⚠ " + st.error;
+    box.append(e);
+    return;
+  }
   const committed = st.committed || "";
   const partial = st.partial || "";
-  const box = $("text");
   if (!committed && !partial) {
-    box.innerHTML = '<span class="placeholder">ابدأ الكلام — يظهر النص هنا…</span>';
+    box.innerHTML = '<span class="placeholder">يظهر النص أثناء الكلام…</span>';
   } else {
     box.textContent = "";
     const c = document.createElement("span");
@@ -105,19 +128,23 @@ function render(st) {
     p.className = "partial";
     p.textContent = partial;
     box.append(c, p);
+    box.scrollTop = box.scrollHeight;
   }
-  lastCommitted = committed;
-  $("dot").classList.toggle("idle", !st.active);
-  $("label").textContent = st.active ? "جارٍ الاستماع…" : "متوقف — النص جاهز للصق";
 }
 
+let busy = false;
 whenReady(() => {
   setInterval(async () => {
     try { render(await api().vk_state()); } catch {}
   }, 250);
 
-  $("stop").onclick = async () => { try { await api().vk_paste(); } catch {} };
-  $("cancel").onclick = async () => { try { await api().vk_cancel(); } catch {} };
+  // نقرة واحدة = بدء، نقرة ثانية = إيقاف (النص يُكتب أثناء الكلام لا بعده)
+  $("toggle").onclick = async () => {
+    if (busy) return;
+    busy = true;
+    try { await api().vk_toggle(); } catch (e) { console.error(e); }
+    setTimeout(() => { busy = false; }, 400);
+  };
 });
 </script>
 </body>

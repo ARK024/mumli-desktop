@@ -1,7 +1,12 @@
-"""لصق النص في التطبيق المركّز (لوحة مفاتيح صوتية عالمية).
+"""كتابة النص في التطبيق المركّز — مباشر عبر SendInput، واللصق احتياطي.
 
-الطريقة: الحافظة + Ctrl+V — هي الأسلم للنصوص العربية (أي تخطيط لوحة مفاتيح)
-وتعمل في أي تطبيق يدعم اللصق. النص يبقى في الحافظة بعد اللصق.
+الوضع الأساسي: `type_text()` يرسل الحروف كمفاتيح يونيكود إلى النافئة
+المركّز **دون لمس الحافظة** — وحده يصلح للإملاء المتواصل الذي يرسل مقاطعًا
+متتابعة أثناء الكلام.
+
+الاحتياطي: الحافظة + Ctrl+V — تعمل في أي تطبيق يدعم اللصق، لكنها تُدمّر
+حافظة المستخدم لكلّ مقطع، لذا نستخدمها فقط إذا فشلت الكتابة المباشرة
+(طرفية/لعبة تلتقط المفاتيح الخام) أو على غير ويندوز.
 """
 
 from __future__ import annotations
@@ -9,14 +14,30 @@ from __future__ import annotations
 import time
 
 
+def type_text(text: str) -> bool:
+    """كتابة مباشرة بـSendInput (ويندوز فقط). يُرجع False إن لم تتوفر."""
+    if not text:
+        return False
+    try:
+        from app import sendinput
+
+        if not sendinput.supported():
+            return False
+        return bool(sendinput.type_text(text))
+    except Exception as ex:  # noqa: BLE001
+        print(f"[insert] sendinput خطأ: {ex}", flush=True)
+        return False
+
+
 def paste(text: str, restore_clipboard: bool = False) -> bool:
-    """نسخ `text` للحافظة ثم Ctrl+V في النافئة النشطة."""
+    """نسخ `text` للحافظة ثم Ctrl+V في النافئة النشطة (احتياطي)."""
     if not text:
         return False
     try:
         import pyperclip
         from pynput.keyboard import Controller, Key
-    except Exception:  # noqa: BLE001
+    except Exception as ex:  # noqa: BLE001
+        print(f"[insert] الحافظة غير متاحة: {ex}", flush=True)
         return False
 
     previous = None
@@ -28,7 +49,8 @@ def paste(text: str, restore_clipboard: bool = False) -> bool:
 
     try:
         pyperclip.copy(text)
-    except Exception:  # noqa: BLE001
+    except Exception as ex:  # noqa: BLE001
+        print(f"[insert] فشل النسخ للحافظة: {ex}", flush=True)
         return False
 
     time.sleep(0.15)  # وقت للنافئة كي تقرأ الحافظة
@@ -37,7 +59,8 @@ def paste(text: str, restore_clipboard: bool = False) -> bool:
         with kb.pressed(Key.ctrl):
             kb.press("v")
             kb.release("v")
-    except Exception:  # noqa: BLE001
+    except Exception as ex:  # noqa: BLE001
+        print(f"[insert] فشل إرسال Ctrl+V: {ex}", flush=True)
         return False
 
     time.sleep(0.35)
@@ -48,3 +71,17 @@ def paste(text: str, restore_clipboard: bool = False) -> bool:
         except Exception:  # noqa: BLE001
             pass
     return True
+
+
+def write(text: str) -> bool:
+    """الكتابة في التطبيق المركّز: مباشر أولًا، ثم لصق كاحتياطي.
+
+    يُسجّل الطريق المُستخدَم حتى نعرف سبب أي مشكلة توافق لاحقًا.
+    """
+    if not text:
+        return False
+    if type_text(text):
+        print(f"[insert] sendinput ✓ {len(text)} حرف", flush=True)
+        return True
+    print(f"[insert] sendinput ✗ → لصق احتياطي ({len(text)} حرف)", flush=True)
+    return paste(text)

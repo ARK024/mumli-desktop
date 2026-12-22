@@ -27,8 +27,12 @@ from app.asr import Engine, default_beam, resolve_langs, words_to_text  # noqa: 
 from app.audio import load_audio  # noqa: E402
 
 SAMPLE_RATE = 16000
-HOTKEY = "<ctrl>+<shift>+<space>"     # صيغة pynput للاختصار العام
-HOTKEY_LABEL = "Ctrl + Shift + Space"
+# لا اختصار عالمي بعد الآن — التحكم عبر الزر العائم وحده.
+OVERLAY_TITLE = "إملاء مُملي"          # نافئة الزر العائم (تظهر دائمًا)
+MAIN_TITLE = "مُملي للكمبيوتر — تفريغ صوتي دون إنترنت"
+# لتمييز نوافئنا: أي نافئة بهذه الأسماء لا تصلح هدفًا للكتابة
+OWN_TITLES = ("مُملي", "إملاء")
+
 LANG_MODELS = {  # اللغة → ملف النموذج
     "ar": "ar.tzf",
     "en": "en-ru-uk.tzf",
@@ -47,6 +51,23 @@ def resource_dir() -> Path:
     """مجلد الموارد داخل التغليف (واجهة HTML) — `_internal` في PyInstaller onedir."""
     meipass = getattr(sys, "_MEIPASS", None)
     return Path(meipass) if meipass else ROOT
+
+
+def _screen_size() -> tuple[int, int]:
+    """حجم الشاشة بالبكسل — لوضع الزر العائم في الزاوية (بلا تبعيات)."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            u = ctypes.windll.user32
+            u.GetSystemMetrics.argtypes = [ctypes.c_int]
+            u.GetSystemMetrics.restype = ctypes.c_int
+            w, h = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+            if w > 0 and h > 0:
+                return int(w), int(h)
+        except Exception:  # noqa: BLE001
+            pass
+    return 1366, 768
 
 
 class EngineCache:
@@ -131,6 +152,7 @@ class LiveDictation:
         self._lang = "ar"
         self.committed: list[dict[str, Any]] = []
         self.partial: list[dict[str, Any]] = []
+        self._new: list[str] = []  # نص مُلتزم حديثًا ولم يُكتب بعد (يُصرَف فورًا)
         self.active = False
         self.error: str | None = None
         self.started_at = 0.0
@@ -140,6 +162,7 @@ class LiveDictation:
         """تجهيز جلسة + طابور + خيط العامل (تُفترض قفل `self._lock`)."""
         self._lang = lang
         self.committed, self.partial, self.error = [], [], None
+        self._new = []
         engine = self.engines.get(lang)
         self._session = engine.create_session(langs=resolve_langs(self._lang))
         self._queue = queue.Queue(maxsize=100)
@@ -245,13 +268,28 @@ class LiveDictation:
     def _apply(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
         if t == "commit":
-            self.committed.extend(ev.get("words", []))
+            words = ev.get("words", [])
+            self.committed.extend(words)
+            # نص جديد يُكتب مباشرة في التطبيق — يُصرَف فورًا لا عند الإيقاف
+            chunk = words_to_text(words)
+            if chunk:
+                self._new.append(chunk)
             self.partial = []
         elif t == "replace":
+            # إعادة صياغة (tinypar) لما كُتب أصلًا — لا نُعيد إرساله وإلا تكرّر
             self.committed = list(ev.get("words", []))
             self.partial = []
         elif t == "partial":
             self.partial = list(ev.get("open", [])) + list(ev.get("tail", []))
+
+    def drain_new_text(self) -> str:
+        """يأخذ النص المُلتزم الذي لم يُكتب بعد ويُفرغ الطابور (بدون قفل طويل)."""
+        with self._lock:
+            if not self._new:
+                return ""
+            text = "".join(self._new)
+            self._new = []
+            return text
 
     # ------------------------------ الحالة ----------------------------- #
     def state(self) -> dict[str, Any]:
@@ -294,9 +332,19 @@ class Api:
         self._cancel = threading.Event()
         self._sim_audio: np.ndarray | None = None  # وضع الاختبار: بثّ من ملف بدل المايك
         self.current_lang = "ar"
-        self._fg: Any = None  # النافئة النشطة عند بدء الإملاء (لإعادتها قبل اللصق)
-        self._hotkey_listener: Any = None
+        self._fg: Any = None  # هدف الكتابة (التطبيق الذي كان مركّزًا عند النقر)
         self._vk_error: str | None = None
+        # متتبِّع النافئة النشطة: هدف احتياطي إن استحوذ الزر على التركيز
+        from app import focus
+
+        self._tracker = focus.ForegroundTracker(OWN_TITLES)
+        self._tracker.start()
+        self._writer_stop: threading.Event | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._discard_writes = False  # إلغاء: لا يُكتب شيء بعد الضغط على «إلغاء»
+        self._write_lock = threading.Lock()  # لا يتقاطع خيطان في الكتابة
+        self._typed = 0  # عدد الأحرف المكتوبة في التطبيق خلال الجلسة الحالية
+        self._focus_warned = False
         self._state: dict[str, Any] = {"phase": "idle", "progress": 0.0, "text": "", "error": None}
 
     def set_lang(self, lang: str) -> bool:
@@ -396,97 +444,185 @@ class Api:
     def live_clear(self) -> bool:
         return self.live.clear()
 
-    # --------------------- لوحة الإملاء الصوتية العالمية ---------------- #
+    # --------------------- الزر العائم: إملاء متواصل ------------------ #
     def vk_toggle(self) -> dict[str, Any]:
-        """تُستدعى من اختصار لوحة المفاتيح (في خيط منفصل)."""
+        """نقرة الزر العائم: تبدأ الإملاء أو توقفه (تُستدعى في خيط منفصل)."""
         if self.live.active:
             return self.vk_paste()
         return self.vk_begin()
 
-    def vk_begin(self) -> dict[str, Any]:
+    def _capture_target(self) -> Any:
+        """التطبيق الذي سنكتب فيه: النافئة النشطة أو آخر نافئة ليست نوافئنا."""
         from app import focus
 
-        self._fg = focus.get_foreground()  # قبل أن تسرق نافئتُنا التركيز
+        captured = focus.get_foreground()
+        target = self._tracker.target_for(captured)
+        print(
+            f"[vk] هدف الكتابة: {target!r} عنوان={focus.get_title(target)!r} "
+            f"مُلتقط={captured!r}",
+            flush=True,
+        )
+        return target
+
+    def vk_begin(self) -> dict[str, Any]:
+        """بدء الإملاء المتواصل — كل نص مُلتزم يُكتب فورًا في التطبيق المركّز."""
+        from app import focus
+
+        target = self._capture_target()
+        self._fg = target
+        self._typed = 0
+        self._focus_warned = False
+        self._discard_writes = False
+        self._vk_error = None
+
         st = self.live_start(self.current_lang)
         if st.get("error") or not st.get("active"):
             self._fg = None
+            self._vk_error = st.get("error") or "تعذّر بدء الإملاء"
+            print(f"[vk] بدء فاشل: {self._vk_error}", flush=True)
             return st
+
+        # نمنع الزر من استلام التركيز عند النقر (وأيضًا بعد إظهاره)
+        focus.make_noactivate_by_title(OVERLAY_TITLE)
         ov = self._win.get("overlay")
         if ov is not None:
             try:
                 ov.show()
-            except Exception:  # noqa: BLE001
-                pass
+                focus.make_noactivate_by_title(OVERLAY_TITLE)  # بعد الإظهار
+                self._resize_overlay(520, 250)
+            except Exception as ex:  # noqa: BLE001
+                print(f"[vk] فشل إظهار/تغيير نافئة الزر: {ex}", flush=True)
+
+        if target:
+            # إن استحوذ الزر على التركيز رغم كل شيء، نعيده للتطبيق الهدف
+            focus.restore(target)
+        else:
+            print(
+                "[vk] تحذّر: لم يُعثَر على تطبيق هدف — سيُكتب في أي تطبيق "
+                "يصبح مركّزًا أثناء الكلام",
+                flush=True,
+            )
+
+        self._writer_stop = threading.Event()
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop, daemon=True, name="mumli-writer"
+        )
+        self._writer_thread.start()
+        print("[vk] بدء الإملاء المتواصل ✓", flush=True)
         return st
 
+    def _stop_writer(self) -> None:
+        """إيقاف خيط الكتابة والانتظار حتى يُنهي ما في يده (بلا سباق)."""
+        stop = self._writer_stop
+        if stop is not None:
+            stop.set()
+        th = self._writer_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+        self._writer_stop = None
+        self._writer_thread = None
+
+    def _writer_loop(self) -> None:
+        """خيط الكتابة: يصرَف النص المُلتزم فورًا إلى التطبيق المركّز."""
+        from app import focus, insert
+
+        stop = self._writer_stop
+        if stop is None:
+            return
+        while not stop.is_set():
+            try:
+                text = self.live.drain_new_text()
+                if text:
+                    self._write(text, focus, insert)
+            except Exception as ex:  # noqa: BLE001
+                print(f"[vk] خطأ في خيط الكتابة: {ex}", flush=True)
+            stop.wait(0.1)
+
+    def _write(self, text: str, focus: Any, insert: Any) -> None:
+        """كتابة النص حيث يجب أن يذهب — يتصرّف كلوحة مفاتيح حقيقية.
+
+        - المركّز تطبيق عادي → نكتب فيه **دون** لمس التركيز (لا نسرقه منه).
+        - المركّز إحدى نوافئنا أو لا شيء → نعيد التركيز للتطبيق الذي بدأنا
+          عنده ثم نكتب (هذا هو الحال الحرج: نجح الزر في الاستيلاء رغم
+          `WS_EX_NOACTIVATE`، أو أغلق المستخدم نافئته).
+        """
+        with self._write_lock:
+            if self._discard_writes:
+                print("[vk] مُلغى — أُهمل النص:", text[:40], flush=True)
+                return
+            fg = focus.get_foreground()
+            dest = fg
+            if not fg or focus.is_own(fg, OWN_TITLES):
+                dest = self._fg
+                if not dest:
+                    print("[vk] لا هدف ولا تطبيق مركّز — أُهمل النص:", text[:40], flush=True)
+                    return
+                if fg != dest:
+                    if not focus.restore(dest):
+                        if not self._focus_warned:
+                            self._focus_warned = True
+                            print(f"[vk] تعذّر إعادة التركيز إلى {dest!r}", flush=True)
+                    time.sleep(0.08)
+            if insert.write(text):
+                self._typed += len(text)
+                print(f"[vk] كُتب ({self._typed}) في {dest!r}: {text.strip()[:60]}", flush=True)
+            else:
+                print("[vk] فشلت الكتابة:", text[:40], flush=True)
+
     def vk_paste(self) -> dict[str, Any]:
-        """إيقاف + لصق النص في التطبيق الذي كان مركّزًا."""
+        """إيقاف الإملاء — يُصرَف آخر ما تبقّى ثم يُطفأ خيط الكتابة."""
+        from app import focus, insert
+
         st = self.live.stop()
-        self._hide_overlay()
-        text = (st.get("committed") or "").strip()
+        self._stop_writer()  # يُنهي ما في يده أولًا حتى لا يسبقه تصفير الهدف
+        # نص أُلتزم أثناء الإيقاف نفسه — لا يُهمل
+        text = self.live.drain_new_text()
+        if text:
+            self._write(text, focus, insert)
         fg, self._fg = self._fg, None
-        print(f"[vk] paste: text_len={len(text)} fg={fg!r} err={st.get('error')!r}", flush=True)
-        if text and fg is not None:
-            threading.Thread(
-                target=self._restore_and_paste, args=(fg, text), daemon=True
-            ).start()
+        self._resize_overlay(190, 52)
+        print(
+            f"[vk] إيقاف: كُتب {self._typed} حرف | هدف={fg!r} | "
+            f"محرَّر={len(st.get('committed') or '')} حرف | خطأ={st.get('error')!r}",
+            flush=True,
+        )
         return st
 
     def vk_cancel(self) -> dict[str, Any]:
-        """إيقاف بدون لصق (إلغاء الإملاء)."""
+        """إيقاف دون كتابة ما تبقّى (إلغاء)."""
         st = self.live.stop()
-        self._hide_overlay()
+        self._discard_writes = True   # أي نص لاحق يُهمل — هذا إلغاء
+        self._stop_writer()
+        self.live.drain_new_text()  # نُفرّغ حتى لا يكتبه الخيط التالي
         self._fg = None
+        self._resize_overlay(190, 52)
+        print("[vk] إلغاء الإملاء", flush=True)
         return st
 
     def vk_state(self) -> dict[str, Any]:
         st = self.live.state()
-        st["hotkey"] = HOTKEY_LABEL
+        st["typed"] = self._typed
+        st["has_target"] = self._fg is not None
         st["error"] = st.get("error") or self._vk_error
         return st
 
-    def _hide_overlay(self) -> None:
+    def _resize_overlay(self, width: int, height: int) -> None:
+        """نافئة صغيرة خاملة، وكبيرة أثناء الكلام — مثبّتة أسفل يمين الشاشة."""
         ov = self._win.get("overlay")
-        if ov is not None:
-            try:
-                ov.hide()
-            except Exception:  # noqa: BLE001
-                pass
-
-    @staticmethod
-    def _restore_and_paste(fg: Any, text: str) -> None:
-        from app import focus, insert
-
-        focus.restore(fg)
-        time.sleep(0.4)
-        insert.paste(text)
-
-    # ------------------------- الاختصار العالمي ------------------------ #
-    def start_hotkey(self) -> bool:
-        """تسجيل اختصار الإملاء العام (pynput). يُرجع False عند التعذّر."""
+        if ov is None:
+            return
         try:
-            from pynput.keyboard import GlobalHotKeys
-        except Exception as ex:  # noqa: BLE001
-            print(f"[hotkey] pynput غير متاح: {ex}", flush=True)
-            return False
-        try:
-            self._hotkey_listener = GlobalHotKeys(
-                {HOTKEY: lambda: threading.Thread(target=self.vk_toggle, daemon=True).start()}
-            )
-            self._hotkey_listener.start()
-            return True
-        except Exception as ex:  # noqa: BLE001
-            print(f"[hotkey] تعذّر تسجيل الاختصار {HOTKEY_LABEL}: {ex}", flush=True)
-            self._hotkey_listener = None
-            return False
-
-    def stop_hotkey(self) -> None:
-        if self._hotkey_listener is not None:
             try:
-                self._hotkey_listener.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self._hotkey_listener = None
+                # تغيير الحجم مرسوم من الزاوية (يبقى أسفل يمين ثابتًا — نداء واحد)
+                from webview.window import FixPoint
+
+                ov.resize(width, height, FixPoint.SOUTH | FixPoint.EAST)
+            except (TypeError, ImportError):
+                ov.resize(width, height)
+                sw, sh = _screen_size()
+                ov.move(max(0, sw - width - 24), max(0, sh - height - 56))
+        except Exception as ex:  # noqa: BLE001
+            print(f"[vk] resize فشل ({width}x{height}): {ex}", flush=True)
 
     # --------------------------- نسخ وحفظ ------------------------------ #
     def copy_text(self, text: str) -> bool:
@@ -523,10 +659,22 @@ class Api:
         except Exception as ex:  # noqa: BLE001
             return f"خطأ: {ex}"
 
-    def quit(self) -> None:
-        self.stop_hotkey()
-        self.live.stop()
+    def shutdown(self) -> None:
+        """إيقاف كل الخيوط عند الخروج — بلا نداءات مفقودة."""
+        self._discard_writes = True
+        self._stop_writer()
+        try:
+            self._tracker.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.live.stop()
+        except Exception:  # noqa: BLE001
+            pass
         self.engines.unload()
+
+    def quit(self) -> None:
+        self.shutdown()
         win = self._win.get("window")
         if win is not None:
             win.destroy()
@@ -561,22 +709,40 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     )
     holder["window"] = window
 
-    # نافذة الإملاء العائمة (تظهر عند ضغط الاختصار)
+    # الزر العائم — يظهر دائمًا فوق كل شيء في أسفل يمين الشاشة.
+    # frameless لشكل «أيقونة». easy_drag يتيح السحب بالضغط والتحريك، والنقرة
+    # البلاحركة تصل الصفحة فتعمل (لأنه لا يمنع انتشار الحدث).
+    sw, sh = _screen_size()
+    pill_w, pill_h = 190, 52
     overlay = webview.create_window(
-        "إملاء مُملي",
+        OVERLAY_TITLE,
         url=(resource_dir() / "app" / "ui" / "vk.html").as_uri(),
         js_api=api,
-        width=560,
-        height=250,
+        width=pill_w,
+        height=pill_h,
+        x=max(0, sw - pill_w - 24),
+        y=max(0, sh - pill_h - 56),
         on_top=True,
-        hidden=True,
+        hidden=False,
         focus=False,
+        frameless=True,
+        easy_drag=True,
         background_color="#12151b",
     )
     holder["overlay"] = overlay
 
-    hotkey_ok = api.start_hotkey()
-    print(f"[hotkey] {HOTKEY_LABEL}: {'مُسجّل ✅' if hotkey_ok else 'غير متاح ⚠️'}", flush=True)
+    # منع الزر من استلام التركيز عند النقر — وإلا ذهب الكتاب إلى مُملي
+    # بدل التطبيق الذي كان المستخدم يعمل عليه. النافئة الأصلية لا تُنشأ إلا
+    # داخل webview.start()، لذا نطبّقها عند حدث loaded أيضًا.
+    from app import focus as _focus
+
+    _focus.make_noactivate_by_title(OVERLAY_TITLE)
+
+    def _overlay_ready(_ev: Any = None) -> None:
+        _focus.make_noactivate_by_title(OVERLAY_TITLE)
+
+    overlay.events.loaded += _overlay_ready
+    print(f"[vk] الزر العائم جاهز ({pill_w}x{pill_h}) في أسفل يمين الشاشة", flush=True)
 
     if autotest:  # وضع الاختبار: بدء تفريغ تلقائي من الواجهة بعد تحميلها (بدون نافذة اختيار)
         import json as _json
@@ -627,7 +793,7 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
 
         window.events.loaded += _auto_live
 
-    if autotest_vk:  # وضع الاختبار: محاكاة ضغط الاختصار (بدء ثم لصق)
+    if autotest_vk:  # وضع الاختبار: محاكاة نقرة الزر (بدء ثم إيقاف)
         def _auto_vk(_ev=None) -> None:
             def _later() -> None:
                 time.sleep(2.0)
@@ -651,8 +817,7 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     try:
         webview.start(debug=bool(__import__("os").environ.get("MUMLI_DEBUG")))
     finally:
-        api.stop_hotkey()
-        engines.unload()
+        api.shutdown()
     return 0
 
 
