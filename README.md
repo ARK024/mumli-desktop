@@ -187,6 +187,32 @@ python scripts/build_portable.py --target linux
 400ms فمعناه كان إملاءً → **يُلغى الأمر ويُكتب النص**. والأمر الحقيقي
 يُنفَّذ عند الصمت فقط، بعد ظهوره على اللوحة (`⌨ ▶ run`).
 
+**التنقّل:** `escape` · `home`/`head` · `end`/`tail` · `page up/down` ·
+`go top`/`go bottom` (Ctrl+Home/End) · `word left/right` · `indent`/`outdent` ·
+`clone line` · `new line above` · `paste enter` — والرموز الناقصة
+`<` `>` `` ` `` `^` `£` `€` `°` وكل صيغ النطق الثانوية (`semi`, `grave`,
+`caret`, `less than`, `full stop`, `apostrophe`…).
+
+### صيغ الكود (محوّلات) — بروح `core/formatters` من تالون
+
+| تقول | يُكتب |
+| --- | --- |
+| `camel` ثم `get user id` | `getUserId` |
+| `pascal` ثم `user profile` | `UserProfile` |
+| `snake` ثم `my var name` | `my_var_name` |
+| `all caps` ثم `todo` | `TODO` |
+| `title case` ثم `hello world` | `Hello World` |
+
+الصيغة تُعرض على اللوحة (`⌨ camelCase →`) وتطبق على المقطع التالي خلال
+3 ثوانٍ — ولا تُطبَّق إن انتهت الصلاحية. إلغاء الزر يمسحها.
+
+### الإسناد
+
+صيغ الرموز والتنقّل والمحوّلات مستوحاة من
+[`talonhub/community`](https://github.com/talonhub/community) (رخصة MIT —
+متوافقة مع GPL-3.0): `core/keys/symbols.py`، `core/keys/keys.talon`،
+`core/edit/edit.talon`، `core/formatters`. التطبيق والتجميع من عملنا.
+
 ### تشخيص الدقة (قياس بدل تخمين)
 
 - **`⚠ تأخر Ns`** على اللوحة: الصوت يتقدّم على المحرّك (يدل على عيّنات
@@ -208,6 +234,7 @@ mumli-desktop/
 │   ├── asr.py            غلاف ctypes فوق مكتبة tinyasr (C API)
 │   ├── audio.py          فك ترميز الصوت → 16kHz mono (PyAV + بديل ffmpeg)
 │   ├── commands.py       أوامر صوتية مغلقة: تطبيع عربي + مطابقة + تنفيذ
+│   ├── formatters.py     صيغ الكود: camelCase / snake_case / UPPER…
 │   ├── focus.py          النافئة النشطة، استعادتها، ومنع سرقة التركيز
 │   ├── insert.py         الكتابة: SendInput مباشرة + اللصق احتياطي
 │   ├── sendinput.py      حقن مفاتيح يونيكود عبر SendInput (ويندوز)

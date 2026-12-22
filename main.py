@@ -377,6 +377,8 @@ class Api:
         self._cmd_show: str = ""   # الأمر المعروض على اللوحة قبل التنفيذ
         self._cmd_until = 0.0      # متى يختفي العرض
         self._cmd_pending: str = ""  # نص أمر معلّق: يُكتب إن ألغاه كلام متابَع
+        self._fmt: str = ""          # صيغة كود معلّقة (camelCase…) للمقطع التالي
+        self._fmt_until = 0.0        # صلاحية الصيغة (ثوانٍ)
         self._lag_warned = False
         self._state: dict[str, Any] = {"phase": "idle", "progress": 0.0, "text": "", "error": None}
 
@@ -512,6 +514,7 @@ class Api:
         self._lag_warned = False
         self._cmd_buf = ""
         self._cmd_pending = ""
+        self._fmt, self._fmt_until = "", 0.0
         self._vk_error = None
 
         # وضع الكود يعمل بالإنجليزية (جدول رموزه ومفاتيحه إنجليزية)
@@ -593,15 +596,17 @@ class Api:
 
     # -------------------------- الأوامر الصوتية ------------------------ #
     def _cancel_pending_command(self) -> None:
-        """إلغاء أمر معلّق قبل تنفيذه (الضغط على الزر = إلغاء)."""
+        """إلغاء أمر/صيغة معلّقة قبل تنفيذها (الضغط على الزر = إلغاء)."""
         t = self._cmd_timer
         if t is not None:
             t.cancel()
             self._cmd_timer = None
             if self._cmd_show:
                 print("[cmd] أُلغي الأمر المعلّق قبل التنفيذ", flush=True)
-            self._cmd_show, self._cmd_until = "", 0.0
-            self._cmd_pending = ""
+        # تُمسح الحالة دائمًا — حتى الصيغ (محوّلات) التي لا تملك مؤقّتًا
+        self._cmd_show, self._cmd_until = "", 0.0
+        self._cmd_pending = ""
+        self._fmt, self._fmt_until = "", 0.0
 
     def _command(self, text: str, dest: Any) -> None:
         """وضع الأوامر: مطابقة بجدول مغلق + عرض 400ms + تنفيذ."""
@@ -694,7 +699,7 @@ class Api:
         فمعناه كان إملاءً — نُلغي الأمر ونكتب النصَين. والأمر الحقيقي يُنفَّذ
         عند الصمت (كما يعمل أي صانع أوامر).
         """
-        from app import commands
+        from app import commands, formatters
 
         if self._cmd_timer is not None:
             # كلام متابَع أثناء أمر معلّق → كان إملاءً، لا أمرًا
@@ -704,6 +709,25 @@ class Api:
             print("[cmd] كلام متابَع — أُلغي الأمر المعلّق وكتبه", flush=True)
             if pending:
                 self._write_text(pending, dest, insert)
+
+        # صيغة الكود (camelCase…): كلمة الصيغة تحضّر المقطع التالي
+        name = formatters.match_fmt(text)
+        if name:
+            self._fmt = name
+            self._fmt_until = time.time() + 3.0
+            self._cmd_show = f"⌨ {name} →"
+            self._cmd_until = time.time() + 3.0
+            print(f"[fmt] الصيغة التالية: {name}", flush=True)
+            return
+        if self._fmt:
+            if time.time() <= self._fmt_until:
+                out = formatters.apply(self._fmt, text)
+                self._fmt, self._fmt_until = "", 0.0
+                self._cmd_show, self._cmd_until = "", 0.0
+                print(f"[fmt] طُبّقت الصيغة: {out!r}", flush=True)
+                self._write_text(out, dest, insert)
+                return
+            self._fmt, self._cmd_show, self._cmd_until = "", "", 0.0  # انتهت
 
         hit = commands.match(text, mode="code")
         if hit is None:
