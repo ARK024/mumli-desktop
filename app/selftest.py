@@ -31,9 +31,15 @@ from typing import Any, Callable
 _MARK = "[selftest] === بداية الفحص الذاتي ==="
 
 # عتبات الفحوصات الحيّة (مقيسة: نظيف=0.09ث · تبديل بطيء=0.17ث بعد الإصلاح)
-_LAG_LIMIT = 8.0     # أقصى تأخر مقبول في جلسة مباشرة بلا تبديل
-_SWITCH_LIMIT = 1.5  # نفس المقدار أثناء تبديل يُحاكي تحميل نموذج بطيء (2ث)
-_MIN_CHARS = 40      # أقل نص مُلتزم متوقع من العيّنة (المقيس 77 حرف)
+_LAG_LIMIT = 8.0        # أقصى تأخر مقبول في جلسة مباشرة بلا تبديل
+_SWITCH_LIMIT = 1.5     # حدّ التبديل الأدنى (أجهزة سريعة: أساس≈0.1ث)
+_SWITCH_FACTOR = 2.5    # على جهاز بطيء: الحدّ =2.5× تأخره الأساسي المقيس
+_SWITCH_SIM = 4.0       # محاكاة تحميل نموذج بطيء (ثوانٍ) — تقع خارج القفل بعد الإصلاح
+_MIN_CHARS = 40         # أقل نص مُلتزم متوقع من العيّنة (المقيس 77 حرف)
+
+
+def _fmt_size(n: int) -> str:
+    return f"{n // 1024**2}MB" if n >= 1024**2 else f"{n // 1024}KB"
 
 
 def _root() -> Path:
@@ -133,12 +139,12 @@ def _check_files(rep: _Report, models_dir: Path, lib_path: Path | None) -> None:
     need = ["ar.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar"]
     missing = [n for n in need if not (models_dir / n).is_file()]
     sizes = [
-        f"{n}={(models_dir / n).stat().st_size // 1024**2}MB"
+        f"{n}={_fmt_size((models_dir / n).stat().st_size)}"
         for n in need
         if (models_dir / n).is_file()
     ]
     if lib_path is not None and lib_path.is_file():
-        sizes.append(f"{lib_path.name}={lib_path.stat().st_size // 1024**2}MB")
+        sizes.append(f"{lib_path.name}={_fmt_size(lib_path.stat().st_size)}")
     elif lib_path is not None:
         missing.append(lib_path.name)
     if missing:
@@ -225,11 +231,14 @@ def _safe(fn: Callable[[], bool]) -> bool:
         return False
 
 
-def _check_live(rep: _Report, cache: Any, sample: Path | None) -> None:
-    """جلسة مباشرة نظيفة: صوت كامل بلا تبديل — النص والتأخير والمهجور."""
+def _check_live(rep: _Report, cache: Any, sample: Path | None) -> float:
+    """جلسة مباشرة نظيفة: صوت كامل بلا تبديل — النص والتأخير والمهجور.
+
+    يُرجع تأخر الجهاز الأساسي (لحساب حدّ بوابة التبديل عليه).
+    """
     if sample is None:
         rep.add("✗", "الإملاء الحي", "العيّنة مفقودة — الفحص متخطّى")
-        return
+        return 0.0
     from app.audio import load_audio
 
     pcm = load_audio(sample)
@@ -253,13 +262,18 @@ def _check_live(rep: _Report, cache: Any, sample: Path | None) -> None:
     if problems:
         detail += f" | ❌ {', '.join(problems)}"
     rep.add("✗" if problems else "✓", "الإملاء الحي", detail)
+    return float(st.get("max_lag") or 0.0)
 
 
-def _check_switch(rep: _Report, cache: Any, sample: Path | None) -> None:
-    """بوابة انحدار تبديل اللغة: تحميل نموذج بطيء (محاكاة 2ث) يجب ألّا يُوقف الصوت.
+def _check_switch(rep: _Report, cache: Any, sample: Path | None, baseline: float) -> None:
+    """بوابة انحدار تبديل اللغة: تحميل نموذج بطيء يجب ألّا يُوقف الصوت.
 
-    قبل الإصلاح كان التحميل داخل قفل المعالجة → تأخر ≥2ث وعيّنات مهجورة.
-    بعد الإصلاح: التحميل خارج القفل → التأخر يبقى صغيرًا مهما طال التحميل.
+    قبل الإصلاح كان التحميل داخل قفل المعالجة → تأخر = زمن التحميل كاملًا
+    وعيّنات مهجورة. بعد الإصلاح: التحميل خارج القفل فيبقى التأخر عند أساس
+    الجهاز. التحميل الفعلي يقع **مسبقًا** هنا (كما تفعل الواجهة عند الإقلاع
+    في بناء 7) — تُحاكى حالة أسوأ: تبديل يطول 4ث. الحدّ تكيّفي:
+    `max(1.5ث, 2.5× الأساس المقيس)` — فلا يُفشل جهازًا بطيء سليم، ولا يمرّر
+    تراجعًا (القفل يمسك النوم كله → تأخر ≥4ث).
     """
     if sample is None:
         rep.add("✗", "تبديل اللغة", "العيّنة مفقودة — الفحص متخطّى")
@@ -269,11 +283,13 @@ def _check_switch(rep: _Report, cache: Any, sample: Path | None) -> None:
     pcm = load_audio(sample)
     dur = pcm.size / 16000.0
     mod = _main_mod()
+    cache.get("en")  # تحميل مسبق + تسخين — كما تفعل الواجهة عند الإقلاع
+    limit = max(_SWITCH_LIMIT, baseline * _SWITCH_FACTOR)
     orig = cache.get
 
     def slow_get(lang: str) -> Any:
         if lang == "en":
-            time.sleep(2.0)  # يحاكي تحميل النموذج على جهاز بطيء (قِيس 1.6–6.8ث)
+            time.sleep(_SWITCH_SIM)  # حالة أسوأ: تبديل بطيء أثناء الكلام
         return orig(lang)
 
     cache.get = slow_get  # type: ignore[method-assign]
@@ -284,7 +300,7 @@ def _check_switch(rep: _Report, cache: Any, sample: Path | None) -> None:
         t0 = time.perf_counter()
         ok = ld.switch_lang("en")
         dt = time.perf_counter() - t0
-        # انتظار يغطي الصوت المتبقي + زمن التحميل الطويل على الأجهزة البطيئة
+        # انتظار يغطي الصوت المتبقي + زمن المحاكاة الطويل
         time.sleep(max(0.0, dur - 3.0) + 2.5)
         st = ld.stop()
     finally:
@@ -294,11 +310,12 @@ def _check_switch(rep: _Report, cache: Any, sample: Path | None) -> None:
         problems.append("التبديل رُفض")
     if st.get("dropped"):
         problems.append(f"مهجور={st['dropped']}")
-    if float(st.get("max_lag") or 0) >= _SWITCH_LIMIT:
-        problems.append(f"تأخر={st['max_lag']}s≥{_SWITCH_LIMIT}")
+    if float(st.get("max_lag") or 0) >= limit:
+        problems.append(f"تأخر={st['max_lag']}s≥{limit:.1f}")
     detail = (
-        f"زمن التبديل={dt:.2f}ث (منها2.0 محاكاة تحميل + تحميل فعلي) | "
-        f"تأخر أقصى={st.get('max_lag')}s | مهجور={st.get('dropped')}"
+        f"زمن التبديل={dt:.2f}ث (منها{_SWITCH_SIM:.0f} محاكاة — التحميل مسبق) | "
+        f"الحد={limit:.1f}s | تأخر أقصى={st.get('max_lag')}s | "
+        f"مهجور={st.get('dropped')}"
     )
     if problems:
         detail += f" | ❌ {', '.join(problems)}"
@@ -427,8 +444,8 @@ def run_selftest(
         sample = _find_sample(root, base)
         _check_transcribe(rep, cache, sample, mod.default_low_cpu())
         _check_commands(rep)
-        _check_live(rep, cache, sample)
-        _check_switch(rep, cache, sample)
+        baseline = _check_live(rep, cache, sample)
+        _check_switch(rep, cache, sample, baseline)
         _scan_log(rep, base)
         _check_defender(rep)
     except Exception:  # noqa: BLE001 — أي انهيار = فشل حرج مسجَّل
