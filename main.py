@@ -296,6 +296,36 @@ class LiveDictation:
         except queue.Full:
             pass
 
+    def switch_lang(self, lang: str) -> bool:
+        """تبديل لغة الجلسة أثناء الكلام (عند تبديل الوضع) — يستبدل الجلسة
+        ويُبقي الطابور وخيط العامل. التبديل تحت نفس قفل العامل، فما يُدفع
+        للقطة التالية يذهب للجلسة الجديدة بلا تداخل ولا فقدان للنص المُلتزم.
+        """
+        with self._lock:
+            if not self.active or lang == self._lang:
+                return False
+            try:
+                engine = self.engines.get(lang)
+                from app.asr import resolve_langs
+
+                new = engine.create_session(langs=resolve_langs(lang))
+                old, self._session = self._session, new
+                self._lang = lang
+                self.partial = []
+                if old is not None:
+                    try:
+                        old.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                print(
+                    f"[vk] لغة الجلسة ← {lang} (تبديل الوضع أثناء الكلام)",
+                    flush=True,
+                )
+                return True
+            except Exception as ex:  # noqa: BLE001
+                print(f"[vk] تعذّر تبديل لغة الجلسة: {ex}", flush=True)
+                return False
+
     def stop(self) -> dict[str, Any]:
         with self._lock:
             if not self.active:
@@ -450,6 +480,9 @@ class Api:
         # --- وضع الزر: إملاء نصّي أو أوامر صوتية ---
         mode = settings.get("mode")
         self._mode = mode if mode in ("dictate", "command", "code") else "dictate"
+        # الأوضاع التي مرت بها الجلسة الحالية — قياس `replace` لا يُعَدّ إن
+        # خلطت (صيغ الأوامر تُنفَّذ كمفاتيح بلا كتابة فتضخّم committed).
+        self._modes_used: set[str] = {self._mode}
         self._cmd_buf = ""      # ما سُمع مؤخرًا في وضع الأوامر (طابور مطابقة)
         self._cmd_timer: threading.Timer | None = None
         self._cmd_show: str = ""   # الأمر المعروض على اللوحة قبل التنفيذ
@@ -598,6 +631,7 @@ class Api:
         self._cmd_pending = ""
         self._fmt, self._fmt_until = "", 0.0
         self._vk_error = None
+        self._modes_used = {self._mode}
 
         # وضع الكود يعمل بالإنجليزية (جدول رموزه ومفاتيحه إنجليزية)
         lang = "en" if self._mode == "code" else self.current_lang
@@ -862,6 +896,15 @@ class Api:
         """
         if self._mode != "dictate":
             return
+        if self._modes_used - {"dictate"}:
+            # خلط أوضاع في الجلسة: صيغ الأوامر تُنفَّذ كمفاتيح ولا تُكتب نصًا
+            # (مقصود) — فـ`committed` يكبر على `_typed_text` بلا علاقة بالدقة.
+            print(
+                "[diag] replace: تُستثنى — وضع تغيّر أثناء الجلسة "
+                f"({'، '.join(sorted(self._modes_used))})",
+                flush=True,
+            )
+            return
         import difflib
 
         final = (st.get("committed") or "").strip()
@@ -922,6 +965,12 @@ class Api:
             self._cmd_buf = ""
             self._cancel_pending_command()
             _save_settings({"mode": mode})
+            # أثناء الكلام قد يغيّر الوضع لغة الجلسة (كود=إنجليزية) — نُبدّل
+            # الجلسة فورًا، وإلا بقيت الجلسة العربية وكتبت نص الكود خامًا
+            # («برنت» بدل print — رُصد فعلاً في سجل المستخدم).
+            if self.live.active:
+                self.live.switch_lang("en" if mode == "code" else self.current_lang)
+            self._modes_used.add(mode)
             label = {"code": "⌨️ كود", "command": "🎛️ أوامر"}.get(mode, "✍️ إملاء")
             print(f"[vk] الوضع: {label}", flush=True)
             tray = self._win.get("tray")
@@ -1122,6 +1171,13 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
 
     window.events.closing += _on_closing
 
+    def _on_before_load(*_a: Any) -> None:
+        # فصل زمني: من دخول الحلقة إلى هنا = تشغيل عملية WebView2؛ ومن هنا
+        # إلى `loaded` = تحميل الصفحة وJS — يكشف أين تُهدر الثواني.
+        _boot("بدأ تحميل الصفحة (عملية WebView2 جاهزة)")
+
+    window.events.before_load += _on_before_load
+
     def _on_loaded(*_a: Any) -> None:
         _boot("الواجهة حُمِّلت (WebView2 جاهز)")
 
@@ -1203,7 +1259,14 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
 
     _boot("دخول حلقة pywebview")
     try:
-        webview.start(debug=bool(__import__("os").environ.get("MUMLI_DEBUG")))
+        # ملف WebView2 ثابت بجانب البرنامج (private_mode=False): كاش V8/GPU
+        # محفوظ بين التشغيلات → تشغيل أسرع، وبلا محاولة حذف مؤقتة تفشل في كل
+        # خروج (`Failed to delete user data folder` في سجل المستخدم).
+        webview.start(
+            debug=bool(__import__("os").environ.get("MUMLI_DEBUG")),
+            private_mode=False,
+            storage_path=str(base_dir() / "webview_profile"),
+        )
     finally:
         api.shutdown()
     return 0
@@ -1304,7 +1367,17 @@ def ensure_stdio() -> None:
             return
 
     try:
-        log = open(base_dir() / "mumli.log", "a", encoding="utf-8", errors="replace")
+        log_path = base_dir() / "mumli.log"
+        # دورة السجل: نُبقي آخر ~100KB — السجل المتراكم من بناءات قديمة
+        # يُضلّل التشخيص (سطور «الزر العائم» وTracebacks لم تعد موجودة).
+        try:
+            if log_path.exists() and log_path.stat().st_size > 100_000:
+                old = base_dir() / "mumli.log.old"
+                old.unlink(missing_ok=True)
+                log_path.rename(old)
+        except OSError:
+            pass  # تدوير تجميلي — الكتابة أهم
+        log = open(log_path, "a", encoding="utf-8", errors="replace")
         sys.stdout = log
         sys.stderr = log
     except Exception:  # noqa: BLE001 — مجلد غير قابل للكتابة (مثل Program Files)

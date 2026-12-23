@@ -21,7 +21,9 @@ engine/libtinyasr.dylib
 
 # سجلات وأدوات الاختبار
 mumli.log
+mumli.log.old
 settings.json
+webview_profile/
 *.log
 .pytest_cache/
 .ruff_cache/
