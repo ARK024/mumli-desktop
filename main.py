@@ -1377,11 +1377,16 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     def _on_loaded(*_a: Any) -> None:
         _boot("الواجهة حُمِّلت (WebView2 جاهز)")
 
-        # تحميل النموذج + تسخينه في الخلفية: زر «بدء» يصبح فوريًا بدل
-        # انتظار التحميل داخل خيط الواجهة (كان يُجمّد النافذة 1.6–6.8 ث).
+        # تحميل اللغتين + تسخينهما في الخلفية: زر «بدء» فوري، وتبديل اللغة
+        # أثناء الكلام استبدال فوري (لا تحميل1.6–6.8 ث ولا تسخين6–13 ث
+        # وسط الجلسة كان يحرق النواتين مع خيط الصوت → تأخّر2.06 ث).
         def _preload() -> None:
             try:
-                api.engines.get(api.current_lang)
+                langs = [api.current_lang] + [
+                    l for l in LANG_MODELS if l != api.current_lang
+                ]
+                for l in langs:
+                    api.engines.get(l)
             except Exception as ex:  # noqa: BLE001
                 print(f"[boot] التحميل المسبق فشل: {ex}", flush=True)
 
