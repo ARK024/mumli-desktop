@@ -398,13 +398,27 @@ class LiveDictation:
                     self.partial = []
                     stale = None
             # خارج القفل: العامل يقرأ `_session` تحت القفل فقط، فلا يملك
-            # أحد الجلستين الآن — الإغلاق هنا لا يُعطّل دفع الصوت.
+            # أحد الجلستين الآن. نُصرّف الجلسة القديمة أولًا — كان إغلاقها
+            # بلا إنهاء يُفقد النص المُلتزم حديثًا عند التبديل (الجملة غير
+            # المكتملة) — ثم نُغلقها.
+            old_events: list[dict[str, Any]] = []
+            if old is not None:
+                try:
+                    old_events = old.finish()
+                except Exception:  # noqa: BLE001
+                    old_events = []
             for done in (old, stale):
                 if done is not None:
                     try:
                         done.close()
                     except Exception:  # noqa: BLE001
                         pass
+            # تطبيق الالتزام فقط — لا نُعيد عرضًا جزئيًا بلغة الجلسة القديمة
+            if old_events:
+                with self._lock:
+                    for ev in old_events:
+                        if ev.get("type") in ("commit", "replace"):
+                            self._apply(ev)
             if stale is not None:
                 return False
             print(
@@ -1617,6 +1631,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="(اختبار) محاكاة اختصار الإملاء: بدء ثم لصق")
     parser.add_argument("--autotest-focus", metavar="NAME",
                         help="(اختبار) تفعيل نافئة بهذا العنوان قبل بدء الإملاء")
+    parser.add_argument("--selftest", action="store_true",
+                        help="فحص ذاتي بلا واجهة → selftest-report.txt (0=سليم)")
     args = parser.parse_args(argv)
 
     models_dir = args.models or (base_dir() / "models")
@@ -1625,6 +1641,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     lib_path = args.lib or (base_dir() / "engine" / _lib_name())
 
+    if args.selftest:
+        from app.selftest import run_selftest
+
+        return run_selftest(models_dir, lib_path)
     if args.transcribe:
         return run_cli(args.transcribe, args.lang, models_dir, lib_path,
                        max_seconds=args.max_seconds)

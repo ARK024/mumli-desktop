@@ -75,6 +75,8 @@ a = Analysis(
         (str(ROOT / "app" / "ui"), "app/ui"),
         # كلام التسخين: يُشغّل مسارات البث الكاملة قبل أول جملة حيّة
         (str(ROOT / "app" / "warmup.wav"), "app"),
+        # عيّنة صوت للفحص الذاتي (77KB) — `Mumli.exe --selftest`
+        (str(ROOT / "tests" / "sample_ar.mp3"), "tests"),
     ],
     hiddenimports=HIDDEN,
     hookspath=[],

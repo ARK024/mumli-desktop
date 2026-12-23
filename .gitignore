@@ -23,6 +23,7 @@ engine/libtinyasr.dylib
 mumli.log
 mumli.log.old
 settings.json
+selftest-report.txt
 webview_profile/
 *.log
 .pytest_cache/
