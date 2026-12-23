@@ -488,6 +488,7 @@ class Api:
         self._cmd_show: str = ""   # الأمر المعروض على اللوحة قبل التنفيذ
         self._cmd_until = 0.0      # متى يختفي العرض
         self._cmd_pending: str = ""  # نص أمر معلّق: يُكتب إن ألغاه كلام متابَع
+        self._cmd_run: Any = None    # تنفيذ معلّق (رموز/أوامر نظام) عند الصمت
         self._fmt: str = ""          # صيغة كود معلّقة (camelCase…) للمقطع التالي
         self._fmt_until = 0.0        # صلاحية الصيغة (ثوانٍ)
         self._lag_warned = False
@@ -495,8 +496,13 @@ class Api:
 
     def set_lang(self, lang: str) -> bool:
         if lang in LANG_MODELS:
-            self.current_lang = lang
-            _save_settings({"lang": lang})
+            if lang != self.current_lang:
+                self.current_lang = lang
+                _save_settings({"lang": lang})
+                # أثناء الكلام: نُبدّل الجلسة فورًا (مثل تبديل الوضع للكود)
+                # — وإلا بقيت الجلسة القديمة تكتب بلغتها.
+                if self.live.active and self._mode != "code":
+                    self.live.switch_lang(lang)
             return True
         return False
 
@@ -629,6 +635,7 @@ class Api:
         self._lag_warned = False
         self._cmd_buf = ""
         self._cmd_pending = ""
+        self._cmd_run = None
         self._fmt, self._fmt_until = "", 0.0
         self._vk_error = None
         self._modes_used = {self._mode}
@@ -719,13 +726,23 @@ class Api:
         # تُمسح الحالة دائمًا — حتى الصيغ (محوّلات) التي لا تملك مؤقّتًا
         self._cmd_show, self._cmd_until = "", 0.0
         self._cmd_pending = ""
+        self._cmd_run = None
         self._fmt, self._fmt_until = "", 0.0
 
     def _command(self, text: str, dest: Any) -> None:
-        """وضع الأوامر: مطابقة بجدول مغلق + عرض 400ms + تنفيذ."""
+        """وضع الأوامر: مطابقة بأوامر النظام ثم جدول مغلق + عرض 400ms."""
         from app import commands
 
         self._cmd_buf = (self._cmd_buf + " " + text).strip()[-60:]
+
+        meta = commands.match_meta(self._cmd_buf, mode="command")
+        if meta is not None:
+            label, kind, value = meta
+            self._cmd_buf = ""
+            print(f"[cmd] أمر نظام مطابق: {label} ← {text!r}", flush=True)
+            self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
+            return
+
         hit = commands.match(self._cmd_buf)
         if hit is None:
             # لا تنفيذ — نعرض فقط ما سُمع حتى لا يُكتب نص غير مقصود
@@ -736,29 +753,45 @@ class Api:
 
         label, actions = hit
         self._cmd_buf = ""
-        self._cancel_pending_command_timer_only()  # أمر سابق لم يُنفَّذ بعد
-        self._cmd_show = f"🎛 {label}"
-        self._cmd_until = time.time() + 0.4
         print(f"[cmd] أمر مطابق: {label} ← {text!r} | هدف={dest!r}", flush=True)
 
-        def _go() -> None:
-            self._cmd_timer = None
-            if self._discard_writes:
-                return
+        def _run_hit() -> None:
             with self._write_lock:
                 ok = commands.execute(actions)
             print(f"[cmd] تنفيذ {label}: {'✓' if ok else '✗'}", flush=True)
 
-        timer = threading.Timer(0.4, _go)
-        timer.daemon = True
-        self._cmd_timer = timer
-        timer.start()
+        self._arm_pending(f"🎛 {label}", _run_hit)
 
     def _cancel_pending_command_timer_only(self) -> None:
         t = self._cmd_timer
         if t is not None:
             t.cancel()
             self._cmd_timer = None
+        self._cmd_run = None
+
+    def _arm_pending(self, show: str, run: Any) -> None:
+        """نافذة العرض+الإلغاء (400ms): يُنفَّذ `run` إن صمت الكلام.
+
+        الإلغاء بثلاثة مسارات: كلام متابَع (كل وضع يقرأه بنفسه)، الزر/المايك
+        (`_cancel_pending_command`)، أو أمر/مطابقة جديدة تحلّ محلّه.
+        """
+        self._cancel_pending_command_timer_only()
+        self._cmd_show = show
+        self._cmd_until = time.time() + 0.4
+        self._cmd_run = run
+
+        def _go() -> None:
+            self._cmd_timer = None
+            fn, self._cmd_run = self._cmd_run, None
+            self._cmd_pending = ""
+            if fn is None or self._discard_writes:
+                return
+            fn()
+
+        timer = threading.Timer(0.4, _go)
+        timer.daemon = True
+        self._cmd_timer = timer
+        timer.start()
 
     def _write(self, text: str, focus: Any, insert: Any) -> None:
         """كتابة النص حيث يجب أن يذهب — يتصرّف كلوحة مفاتيح حقيقية.
@@ -793,6 +826,10 @@ class Api:
                 # وضع الكود: يُطابق ثم يُكتب ما لم يُطابق (الإملاء يستمر)
                 self._code_write(text, dest, focus, insert)
                 return
+            if self._mode == "dictate":
+                # وضع الإملاء: رموز/أوامر نظام بنافذة إلغاء — وإلا حرفية
+                self._dictate_write(text, dest, insert)
+                return
             self._write_text(text, dest, insert)
 
     def _write_text(self, text: str, dest: Any, insert: Any) -> None:
@@ -823,6 +860,15 @@ class Api:
             if pending:
                 self._write_text(pending, dest, insert)
 
+        # أوامر النظام (أوضاع/لغات/إيقاف) — عربية رغم جدول الكود الإنجليزي
+        meta = commands.match_meta(text, mode="code")
+        if meta is not None:
+            label, kind, value = meta
+            self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب حرفيًا
+            print(f"[cmd] أمر نظام (كود) مطابق: {label} ← {text!r}", flush=True)
+            self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
+            return
+
         # صيغة الكود (camelCase…): كلمة الصيغة تحضّر المقطع التالي
         name = formatters.match_fmt(text)
         if name:
@@ -849,23 +895,80 @@ class Api:
 
         label, actions = hit
         self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب بدل التنفيذ
-        self._cmd_show = f"⌨ {label}"
-        self._cmd_until = time.time() + 0.4
         print(f"[cmd] أمر كود مطابق: {label} ← {text!r}", flush=True)
 
-        def _go() -> None:
-            self._cmd_timer = None
-            self._cmd_pending = ""
-            if self._discard_writes:
-                return
+        def _run_hit() -> None:
             with self._write_lock:
                 ok = commands.execute(actions)
             print(f"[cmd] تنفيذ {label}: {'✓' if ok else '✗'}", flush=True)
 
-        timer = threading.Timer(0.4, _go)
-        timer.daemon = True
-        self._cmd_timer = timer
-        timer.start()
+        self._arm_pending(f"⌨ {label}", _run_hit)
+
+    # ------------------- وضع الإملاء: رموز + أوامر نظام ----------------- #
+    def _dictate_write(self, text: str, dest: Any, insert: Any) -> None:
+        """وضع الإملاء: رموز وأوامر نظام بنافذة إلغاء — وإلا كتابة حرفية.
+
+        مطابقة **تامة فقط** على المقطع: إن طابق → نافذة 400ms؛ صمت = تنفيذ،
+        وكلام متابَع = كان إملاءً حرفيًا فيُكتب المقطع كلامًا (نفس آلية
+        وضع الكود) — فلا تُسرق عبارة من النثر.
+        """
+        from app import commands
+
+        if self._cmd_timer is not None:
+            # كلام متابَع أثناء نافذة معلّقة → كان إملاءً: نُلغي ونكتب المعلّق
+            self._cancel_pending_command_timer_only()
+            pending, self._cmd_pending = self._cmd_pending, ""
+            self._cmd_show, self._cmd_until = "", 0.0
+            print("[cmd] إملاء متابَع — أُلغي الأمر المعلّق وكتبه", flush=True)
+            if pending:
+                self._write_text(pending, dest, insert)
+
+        meta = commands.match_meta(text, mode="dictate")
+        if meta is not None:
+            label, kind, value = meta
+            self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب حرفيًا
+            print(f"[cmd] أمر نظام (إملاء) مطابق: {label} ← {text!r}", flush=True)
+            self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
+            return
+
+        hit = commands.match_symbol(text)
+        if hit is not None:
+            label, actions = hit
+            self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب الكلمة
+            print(f"[cmd] رمز مطابق: {label} ← {text!r} (نافذة إلغاء 400ms)", flush=True)
+            self._arm_pending(
+                f"🔣 {label}", lambda: self._run_symbol(actions, dest, insert)
+            )
+            return
+
+        self._write_text(text, dest, insert)
+
+    def _run_symbol(self, actions: list[str], dest: Any, insert: Any) -> None:
+        """تنفيذ رمز: النص يُكتب ويُعدّ في العدّاد (يبقى قياس replace صادقًا)."""
+        from app import commands
+
+        with self._write_lock:
+            if self._discard_writes:
+                return
+            for act in actions:
+                if act.startswith("@"):
+                    commands.execute([act])
+                else:
+                    self._write_text(act, dest, insert)
+        print(f"[cmd] تنفيذ رمز: {' '.join(actions)!r}", flush=True)
+
+    def _run_meta(self, kind: str, value: str) -> None:
+        """تنفيذ أمر نظام: وضع / لغة / إيقاف — نفس مسارات الواجهة والـtray."""
+        print(f"[cmd] تنفيذ أمر نظام: {kind}={value!r}", flush=True)
+        if kind == "mode":
+            self.set_mode(value)
+            label = {"code": "⌨️ كود", "command": "🎛️ أوامر"}.get(value, "✍️ إملاء")
+            self._tray_notify("🔄 الوضع", label)
+        elif kind == "lang":
+            if self.set_lang(value):
+                self._tray_notify("🌐 اللغة", LANG_LABELS.get(value, value))
+        elif kind == "stop" and self.live.active:
+            self.vk_paste()
 
     def vk_paste(self) -> dict[str, Any]:
         """إيقاف الإملاء — يُصرَف آخر ما تبقّى ثم يُطفأ خيط الكتابة."""
