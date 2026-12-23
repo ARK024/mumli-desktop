@@ -16,20 +16,22 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
-
-import numpy as np
+from typing import TYPE_CHECKING, Any
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.asr import Engine, default_beam, resolve_langs, words_to_text  # noqa: E402
-from app.audio import load_audio  # noqa: E402
+# «الصاروخ»: الاستيرادات الثقيلة مؤجّلة إلى أول استخدام فعلي — numpy وapp.asr
+# (ctypes) وapp.audio (PyAV/ffmpeg) تُستورد داخل الدوال لا في رأس الملف، فيكون
+# الإقلاع = Python خفيف + أيقونة الـ tray فقط. TYPE_CHECKING يُبقي الأنواع
+# (`np.ndarray`, `Engine`) مقروءة للفاحص دون استيرادها وقت التشغيل.
+if TYPE_CHECKING:
+    import numpy as np
+    from app.asr import Engine
 
 SAMPLE_RATE = 16000
-# لا اختصار عالمي بعد الآن — التحكم عبر الزر العائم وحده.
-OVERLAY_TITLE = "إملاء مُملي"          # نافئة الزر العائم (تظهر دائمًا)
+# لا اختصار عالمي — التحكم عبر أيقونة الـ tray وحدها (نقر يسار = بدء/إيقاف).
 MAIN_TITLE = "مُملي للكمبيوتر — تفريغ صوتي دون إنترنت"
 # لتمييز نوافئنا: أي نافئة بهذه الأسماء لا تصلح هدفًا للكتابة
 OWN_TITLES = ("مُملي", "إملاء")
@@ -73,21 +75,60 @@ def resource_dir() -> Path:
     return Path(meipass) if meipass else ROOT
 
 
-def _screen_size() -> tuple[int, int]:
-    """حجم الشاشة بالبكسل — لوضع الزر العائم في الزاوية (بلا تبعيات)."""
-    if sys.platform.startswith("win"):
-        try:
-            import ctypes
+# --------------------------------------------------------------------------- #
+#  قياس الإقلاع: علامة زمنية + حجم الذاكرة عند كل معلم — نُصدّر «الصاروخ»
+#  مقيَّدًا بالأرقام لا بالوعود:  [boot] +1.23s النص | RSS=180MB
+# --------------------------------------------------------------------------- #
+_BOOT_T0 = time.perf_counter()
 
-            u = ctypes.windll.user32
-            u.GetSystemMetrics.argtypes = [ctypes.c_int]
-            u.GetSystemMetrics.restype = ctypes.c_int
-            w, h = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-            if w > 0 and h > 0:
-                return int(w), int(h)
-        except Exception:  # noqa: BLE001
-            pass
-    return 1366, 768
+
+def _rss_mb() -> float:
+    """الذاكرة المستعملة الآن (MB) — win32 عبر psapi، وليندوز عبر resource."""
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+            from ctypes import wintypes
+
+            class PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi = ctypes.windll.psapi
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            pmc = PMC()
+            pmc.cb = ctypes.sizeof(PMC)
+            if psapi.GetProcessMemoryInfo(
+                k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb
+            ):
+                return pmc.WorkingSetSize / (1024 * 1024)
+            return 0.0
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:  # noqa: BLE001 — قياس تجميلي لا يُعطّل البرنامج
+        return 0.0
+
+
+def _boot(msg: str) -> None:
+    """علامة إقلاع في السجل — تُستدعى بعد `ensure_stdio()` وحدها."""
+    print(
+        f"[boot] +{time.perf_counter() - _BOOT_T0:5.2f}s {msg} "
+        f"| RSS={_rss_mb():.0f}MB",
+        flush=True,
+    )
 
 
 class EngineCache:
@@ -106,6 +147,9 @@ class EngineCache:
         with self._lock:
             eng = self._engines.get(lang)
             if eng is None:
+                from app.asr import Engine  # مؤجّل: يستورد numpy معه
+
+                t0 = time.perf_counter()
                 models = self.models_dir
                 eng = Engine(
                     asr_path=models / LANG_MODELS[lang],
@@ -114,6 +158,7 @@ class EngineCache:
                     lib_path=self.lib_path,
                     threads=self.threads,
                 )
+                _boot(f"المحرّك + numpy جاهزان ({time.perf_counter() - t0:.2f}s)")
                 self._engines[lang] = eng
             return eng
 
@@ -191,6 +236,8 @@ class LiveDictation:
         self._new = []
         self.dropped, self.lag, self.max_lag = 0, 0.0, 0.0
         engine = self.engines.get(lang)
+        from app.asr import resolve_langs
+
         self._session = engine.create_session(langs=resolve_langs(self._lang))
         self._queue = queue.Queue(maxsize=100)
         self.active = True
@@ -274,6 +321,8 @@ class LiveDictation:
                     self.error = str(ex)
                 self._session.close()
                 self._session = None
+        from app.asr import words_to_text
+
         print(
             f"[diag] تشخيص: تأخر أقصى={max(self.max_lag, self.lag):.2f}s | "
             f"عيّنات مهجورة={self.dropped} (كل عيّنة 0.1s صوت) | "
@@ -306,6 +355,8 @@ class LiveDictation:
                     return
 
     def _apply(self, ev: dict[str, Any]) -> None:
+        from app.asr import words_to_text
+
         t = ev.get("type")
         if t == "commit":
             words = ev.get("words", [])
@@ -333,6 +384,8 @@ class LiveDictation:
 
     # ------------------------------ الحالة ----------------------------- #
     def state(self) -> dict[str, Any]:
+        from app.asr import words_to_text
+
         with self._lock:
             return {
                 "active": self.active,
@@ -348,6 +401,8 @@ class LiveDictation:
             }
 
     def final_text(self) -> str:
+        from app.asr import words_to_text
+
         with self._lock:
             return words_to_text(self.committed)
 
@@ -380,7 +435,7 @@ class Api:
         self.current_lang = lang if lang in LANG_MODELS else "ar"
         self._fg: Any = None  # هدف الكتابة (التطبيق الذي كان مركّزًا عند النقر)
         self._vk_error: str | None = None
-        # متتبِّع النافئة النشطة: هدف احتياطي إن استحوذ الزر على التركيز
+        # متتبِّع النافئة النشطة: هدف احتياطي إن استحوذت نوافئنا على التركيز
         from app import focus
 
         self._tracker = focus.ForegroundTracker(OWN_TITLES)
@@ -414,8 +469,6 @@ class Api:
 
     # ------------------------------ الملفات ---------------------------- #
     def info(self) -> dict[str, Any]:
-        from app.audio import is_audio_file  # noqa: F401
-
         return {
             "languages": [{"code": k, "label": v} for k, v in LANG_LABELS.items()],
             "models_dir": str(self.engines.models_dir),
@@ -456,6 +509,9 @@ class Api:
         return True
 
     def _transcribe_worker(self, path: str, lang: str) -> None:
+        from app.asr import resolve_langs
+        from app.audio import load_audio
+
         try:
             self._state = {"phase": "decoding", "progress": 0.0, "text": "",
                            "error": None, "file": path}
@@ -505,10 +561,10 @@ class Api:
     def live_clear(self) -> bool:
         return self.live.clear()
 
-    # --------------------- الزر العائم: إملاء متواصل ------------------ #
+    # ------------------- أيقونة الـ tray: إملاء متواصل ------------------ #
     def vk_toggle(self) -> dict[str, Any]:
-        """نقرة الزر العائم: تبدأ الإملاء أو توقفه (تُستدعى في خيط منفصل)."""
-        # لا نُلغي الأمر المعلّق هنا: المستخدم قد يضغط الزر لإيقاف الإملاء
+        """نقرة أيقونة الـ tray: تبدأ الإملاء أو توقفه (خيط الـ tray)."""
+        # لا نُلغي الأمر المعلّق هنا: المستخدم قد يضغط الأيقونة لإيقاف الإملاء
         # بعد أن يقول الأمر مباشرة، فيضيع ما قاله. الإلغاء في `vk_cancel` فقط.
         if self.live.active:
             return self.vk_paste()
@@ -550,18 +606,15 @@ class Api:
             self._fg = None
             self._vk_error = st.get("error") or "تعذّر بدء الإملاء"
             print(f"[vk] بدء فاشل: {self._vk_error}", flush=True)
+            self._tray_notify("تعذّر بدء الإملاء", str(self._vk_error), kind=3)
             return st
 
-        # نمنع الزر من استلام التركيز عند النقر (وأيضًا بعد إظهاره)
-        focus.make_noactivate_by_title(OVERLAY_TITLE)
-        ov = self._win.get("overlay")
-        if ov is not None:
-            try:
-                ov.show()
-                focus.make_noactivate_by_title(OVERLAY_TITLE)  # بعد الإظهار
-                self._resize_overlay(340, 146)
-            except Exception as ex:  # noqa: BLE001
-                print(f"[vk] فشل إظهار/تغيير نافئة الزر: {ex}", flush=True)
+        # التغذية الراجعة عبر أيقونة الـ tray — بلا نافئة WebView2 ثانية
+        self._tray_recording(True)
+        self._tray_notify(
+            "بدأ الإملاء",
+            "تكلّم الآن… نقر يسار على أيقونة الـ tray للإيقاف",
+        )
 
         if target:
             # إن استحوذ الزر على التركيز رغم كل شيء، نعيده للتطبيق الهدف
@@ -678,8 +731,8 @@ class Api:
 
         - المركّز تطبيق عادي → نكتب فيه **دون** لمس التركيز (لا نسرقه منه).
         - المركّز إحدى نوافئنا أو لا شيء → نعيد التركيز للتطبيق الذي بدأنا
-          عنده ثم نكتب (هذا هو الحال الحرج: نجح الزر في الاستيلاء رغم
-          `WS_EX_NOACTIVATE`، أو أغلق المستخدم نافئته).
+          عنده ثم نكتب (هذا هو الحال الحرج: استحوذت نافئتنا على التركيز،
+          أو أغلق المستخدم نافئته).
         """
         with self._write_lock:
             if self._discard_writes:
@@ -791,7 +844,8 @@ class Api:
         if text:
             self._write(text, focus, insert)
         fg, self._fg = self._fg, None
-        self._resize_overlay(250, 72)
+        self._tray_recording(False)
+        self._tray_notify("انتهى الإملاء", f"كُتب {self._typed} حرف")
         print(
             f"[vk] إيقاف: كُتب {self._typed} حرف | هدف={fg!r} | "
             f"محرَّر={len(st.get('committed') or '')} حرف | خطأ={st.get('error')!r}",
@@ -837,7 +891,7 @@ class Api:
         self._stop_writer()
         self.live.drain_new_text()  # نُفرّغ حتى لا يكتبه الخيط التالي
         self._fg = None
-        self._resize_overlay(250, 72)
+        self._tray_recording(False)
         print("[vk] إلغاء الإملاء", flush=True)
         return st
 
@@ -870,6 +924,9 @@ class Api:
             _save_settings({"mode": mode})
             label = {"code": "⌨️ كود", "command": "🎛️ أوامر"}.get(mode, "✍️ إملاء")
             print(f"[vk] الوضع: {label}", flush=True)
+            tray = self._win.get("tray")
+            if tray is not None:
+                tray.set_mode(mode)  # علامة ✓ في قائمة الـ tray
         return self.vk_state()
 
     def vk_first_run(self) -> bool:
@@ -880,9 +937,35 @@ class Api:
         return True
 
     def vk_reset_first_run(self) -> bool:
-        """إعادة إشارة الترحيب (زر في الإعدادات) — تظهر في التشغيل القادم."""
-        _save_settings({"seen": False})
+        """إعادة إشارة الترحيب (زر في الإعدادات) — تظهر فورًا عبر الـ tray."""
+        _save_settings({"seen": True})
+        self._tray_notify(
+            "مرحبًا بك في مُملي",
+            "نقر يسار على أيقونة الـ tray يبدأ الإملاء · يمينًا للقائمة",
+        )
         return True
+
+    # ------------------------- أيقونة الـ tray ------------------------- #
+    def _tray_recording(self, on: bool) -> None:
+        """تغيير أيقونة الـ tray: دائرة زرقاء أثناء الاستماع."""
+        tray = self._win.get("tray")
+        if tray is not None:
+            try:
+                tray.set_recording(on)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _tray_notify(self, title: str, msg: str, kind: int = 1) -> None:
+        """بالون في الزاوية — التغذية الراجعة بعد حذف النافئة العائمة.
+
+        kind: 1=معلومات · 2=تحذير · 3=خطأ (NIIF_* في Win32).
+        """
+        tray = self._win.get("tray")
+        if tray is not None:
+            try:
+                tray.notify(title, msg, kind)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _live_warning(self) -> str:
         """تحذير على اللوحة: تأخر المعالجة أو صوت مفقود — سبب انخفاض الدقة."""
@@ -894,24 +977,6 @@ class Api:
         if self.live.dropped:
             bits.append(f"⚠ فقد {self.live.dropped} عيّنة صوت")
         return " · ".join(bits)
-
-    def _resize_overlay(self, width: int, height: int) -> None:
-        """نافئة صغيرة خاملة، وكبيرة أثناء الكلام — مثبّتة أسفل يمين الشاشة."""
-        ov = self._win.get("overlay")
-        if ov is None:
-            return
-        try:
-            try:
-                # تغيير الحجم مرسوم من الزاوية (يبقى أسفل يمين ثابتًا — نداء واحد)
-                from webview.window import FixPoint
-
-                ov.resize(width, height, FixPoint.SOUTH | FixPoint.EAST)
-            except (TypeError, ImportError):
-                ov.resize(width, height)
-                sw, sh = _screen_size()
-                ov.move(max(0, sw - width - 24), max(0, sh - height - 56))
-        except Exception as ex:  # noqa: BLE001
-            print(f"[vk] resize فشل ({width}x{height}): {ex}", flush=True)
 
     # --------------------------- نسخ وحفظ ------------------------------ #
     def copy_text(self, text: str) -> bool:
@@ -965,6 +1030,13 @@ class Api:
 
     def quit(self) -> None:
         self.shutdown()
+        self._win["quitting"] = True  # إغلاق حقيقي: حدث closing لا يُخفى
+        tray = self._win.get("tray")
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:  # noqa: BLE001
+                pass
         win = self._win.get("window")
         if win is not None:
             win.destroy()
@@ -976,8 +1048,7 @@ class Api:
 def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None,
             autotest_live: str | None = None, autotest_vk: str | None = None,
             autotest_focus: str | None = None) -> int:
-    import webview
-
+    _boot("دخول run_gui")
     ui = resource_dir() / "app" / "ui" / "index.html"
     if not ui.is_file():
         print(f"لم يتم العثور على الواجهة: {ui}", file=sys.stderr)
@@ -986,6 +1057,44 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     engines = EngineCache(models_dir, lib_path)
     holder: dict[str, Any] = {}
     api = Api(holder, engines)
+    _boot("Api جاهز (webview والمحرّك لم يُحمَّلا بعد)")
+
+    # أيقونة الـ tray أولًا — ctypes خالص بدل الزر العائم (بلا WebView2 ثانية):
+    # نقر يسار = بدء/إيقاف · يمين = قائمة (الوضع/فتح/خروج) · balloons بدل اللوحة.
+    if sys.platform.startswith("win"):
+        from app.tray import Tray
+
+        def _open_window() -> None:
+            win = holder.get("window")
+            if win is None:
+                return
+            try:
+                win.show()
+                if hasattr(win, "restore"):
+                    win.restore()
+            except Exception as ex:  # noqa: BLE001
+                print(f"[tray] فشل فتح النافذة: {ex}", flush=True)
+
+        tray = Tray(
+            on_toggle=api.vk_toggle,
+            on_open=_open_window,
+            on_quit=api.quit,
+            on_mode=api.set_mode,
+            mode=api.info().get("mode", "dictate"),
+        )
+        if tray.start():
+            holder["tray"] = tray
+            _boot("أيقونة الـ tray جاهزة")
+            if api.vk_first_run():
+                tray.notify(
+                    "مرحبًا بك في مُملي",
+                    "نقر يسار على أيقونة الـ tray يبدأ الإملاء · "
+                    "يمينًا للقائمة (الوضع/الإعدادات/خروج)",
+                )
+        else:
+            print("[tray] لم تظهر أيقونة الـ tray — استمر البرنامج بلاها", flush=True)
+
+    import webview
 
     window = webview.create_window(
         "مُملي للكمبيوتر — تفريغ صوتي دون إنترنت",
@@ -998,41 +1107,25 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
         text_select=True,
     )
     holder["window"] = window
+    _boot("نافئة الواجهة أُنشئت (WebView2 يبدأ تحميلها)")
 
-    # الزر العائم — يظهر دائمًا فوق كل شيء في أسفل يمين الشاشة.
-    # frameless لشكل «أيقونة». easy_drag يتيح السحب بالضغط والتحريك، والنقرة
-    # البلاحركة تصل الصفحة فتعمل (لأنه لا يمنع انتشار الحدث).
-    sw, sh = _screen_size()
-    pill_w, pill_h = 250, 72
-    overlay = webview.create_window(
-        OVERLAY_TITLE,
-        url=(resource_dir() / "app" / "ui" / "vk.html").as_uri(),
-        js_api=api,
-        width=pill_w,
-        height=pill_h,
-        x=max(0, sw - pill_w - 24),
-        y=max(0, sh - pill_h - 56),
-        on_top=True,
-        hidden=False,
-        focus=False,
-        frameless=True,
-        easy_drag=True,
-        background_color="#12151b",
-    )
-    holder["overlay"] = overlay
+    # إغلاق النافذة = إخفاء فوري وإعادة فتحها من الـ tray بلا انتظار.
+    # حدث `closing` يُلغى بإرجاع False (راجع pywebview Event.set).
+    def _on_closing(*_a: Any) -> Any:
+        if holder.get("quitting"):
+            return None  # خروج حقيقي من قائمة الـ tray
+        try:
+            window.hide()
+        except Exception as ex:  # noqa: BLE001
+            print(f"[ui] فشل إخفاء النافذة: {ex}", flush=True)
+        return False  # يُلغى الإغلاق → تبقى حيّة مخفية
 
-    # منع الزر من استلام التركيز عند النقر — وإلا ذهب الكتاب إلى مُملي
-    # بدل التطبيق الذي كان المستخدم يعمل عليه. النافئة الأصلية لا تُنشأ إلا
-    # داخل webview.start()، لذا نطبّقها عند حدث loaded أيضًا.
-    from app import focus as _focus
+    window.events.closing += _on_closing
 
-    _focus.make_noactivate_by_title(OVERLAY_TITLE)
+    def _on_loaded(*_a: Any) -> None:
+        _boot("الواجهة حُمِّلت (WebView2 جاهز)")
 
-    def _overlay_ready(_ev: Any = None) -> None:
-        _focus.make_noactivate_by_title(OVERLAY_TITLE)
-
-    overlay.events.loaded += _overlay_ready
-    print(f"[vk] الزر العائم جاهز ({pill_w}x{pill_h}) في أسفل يمين الشاشة", flush=True)
+    window.events.loaded += _on_loaded
 
     if autotest:  # وضع الاختبار: بدء تفريغ تلقائي من الواجهة بعد تحميلها (بدون نافذة اختيار)
         import json as _json
@@ -1058,6 +1151,8 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
 
         def _auto_live(_ev=None) -> None:
             def _later() -> None:
+                from app.audio import load_audio
+
                 time.sleep(1.5)
                 api._sim_audio = load_audio(autotest_live)
                 js = ("document.querySelector('.tabs button[data-tab=\"live\"]').click();"
@@ -1086,6 +1181,8 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     if autotest_vk:  # وضع الاختبار: محاكاة نقرة الزر (بدء ثم إيقاف)
         def _auto_vk(_ev=None) -> None:
             def _later() -> None:
+                from app.audio import load_audio
+
                 time.sleep(2.0)
                 api._sim_audio = load_audio(autotest_vk)
                 if autotest_focus:  # وضع الاختبار: نفعّل نافئة الهدف قبل البدء
@@ -1104,6 +1201,7 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
 
         window.events.loaded += _auto_vk
 
+    _boot("دخول حلقة pywebview")
     try:
         webview.start(debug=bool(__import__("os").environ.get("MUMLI_DEBUG")))
     finally:
@@ -1154,6 +1252,9 @@ def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None,
     ما يجعل قياس الأداء المستمر من CI مستحيلًا.
     """
     try:
+        from app.asr import default_beam, resolve_langs
+        from app.audio import load_audio
+
         engines = EngineCache(models_dir, lib_path)
         print(f"الملف: {path}\nاللغة: {lang}", flush=True)
         print(f"النظام: {os.cpu_count()} منطقي | خيوط المحرّك: {engines.threads} | "
@@ -1214,6 +1315,7 @@ def ensure_stdio() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ensure_stdio()
+    _boot("وحدات الأساس جاهزة — numpy والمحرّك وPyAV مؤجّلة")
     parser = argparse.ArgumentParser(description="مُملي للكمبيوتر")
     parser.add_argument("--transcribe", metavar="FILE", help="تفريغ ملف بدون واجهة")
     parser.add_argument("--max-seconds", type=float, default=None, metavar="N",

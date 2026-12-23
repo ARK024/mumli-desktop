@@ -55,7 +55,7 @@
   </button>
 </nav>
 
-<div class="hotkey-bar" title="الزر العائم يظهر فوق كل شيء أسفل يمين الشاشة، ويكتب في أي تطبيق مفتوح — بلا اختصار ولا لصق">
+<div class="hotkey-bar" title="أيقونة مُملي في شريط المهام (أسفل يمين الشاشة بجانب الساعة): نقر يسار يبدأ الإملاء ويكتب في أي تطبيق مفتوح — بلا اختصار ولا لصق">
   <svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg>
   <b>اضغط للكلام</b> — يكتب في أي تطبيق
 </div>
@@ -98,7 +98,7 @@
   <section id="tab-live" hidden role="tabpanel" aria-label="إملاء مباشر">
     <div class="card">
       <h2><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="t"> إملاء مباشر — يكتب في أي تطبيق</span></h2>
-      <p class="hint" title="زر المايك هنا والزر العائم أسفل يمين الشاشة يبدآن نفس الجلسة: الهدف هو التطبيق الذي تركّز عليه، والنص يظهر هنا نسخة للمتابعة.">نفس <b>الزر العائم</b> — يكتب في التطبيق المركّز، ونسخة هنا للمتابعة.</p>
+      <p class="hint" title="زر المايك هنا وأيقونة الـ tray يبدآن نفس الجلسة: الهدف هو التطبيق الذي تركّز عليه، والنص يظهر هنا نسخة للمتابعة.">نفس <b>أيقونة الـ tray</b> — يكتب في التطبيق المركّز، ونسخة هنا للمتابعة.</p>
       <div class="live-controls">
         <button id="mic" class="mic" aria-pressed="false">
           <svg class="ic" aria-hidden="true"><use id="mic-use" href="#i-mic"/></svg><span class="t" id="mic-label">ابدأ الإملاء</span>
@@ -138,7 +138,7 @@
       </div>
 
       <div class="set-row">
-        <span class="set-label" id="lbl-mode">وضع الزر العائم</span>
+        <span class="set-label" id="lbl-mode">وضع الإملاء (أيقونة الـ tray)</span>
         <div class="seg" role="radiogroup" aria-labelledby="lbl-mode">
           <button class="seg-btn on" data-mode="dictate" role="radio" aria-checked="true" title="يكتب كلامك نصًا في التطبيق">
             <svg class="ic" aria-hidden="true"><use href="#i-pen"/></svg><span class="t"> إملاء</span>
@@ -162,7 +162,7 @@
 
       <div class="set-row">
         <span class="set-label">إشارة الترحيب</span>
-        <button id="reset-tip" class="ghost" title="تظهر بطاقة صغيرة على الزر العائم في أول تشغيل"><span class="t">إظهارها في التشغيل القادم</span></button>
+        <button id="reset-tip" class="ghost" title="تظهر رسالة ترحيب (بالون) بجانب أيقونة الـ tray"><span class="t">إظهارها الآن</span></button>
       </div>
     </div>
 

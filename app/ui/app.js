@@ -228,7 +228,7 @@ $("save").onclick = async () => {
 };
 
 /* =========================== الإملاء المباشر =========================== */
-/* نفس جلسة الزر العائم: زر واحد يبدأ/يوقف — وهذا التبويب مرآتها وتحكّمها.
+/* نفس جلسة أيقونة الـ tray: زر واحد يبدأ/يوقف — وهذا التبويب مرآتها وتحكّمها.
    الحالة تُقرأ من vk_state فلا يهم أيُّ الزرَّين بدأ الجلسة. */
 let micBusy = false;
 let lastCommitted = "";
@@ -262,7 +262,7 @@ function renderLive(st) {
   $("live-timer").hidden = !active;
   if (active) $("live-timer").textContent = fmtClock(st.seconds);
 
-  /* الهدف والعدّاد — يظهران سواء بدأنا من هنا أو من الزر العائم */
+  /* الهدف والعدّاد — يظهران سواء بدأنا من هنا أو من أيقونة الـ tray */
   const tgt = $("live-target");
   const tspan = tgt.querySelector(".t");
   if (active) {
@@ -274,7 +274,7 @@ function renderLive(st) {
     tspan.textContent = " " + line;
     tgt.classList.toggle("warn", !!st.warn);
   } else {
-    tspan.textContent = " نفس الزر العائم — يكتب في التطبيق المركّز";
+    tspan.textContent = " نفس أيقونة الـ tray — يكتب في التطبيق المركّز";
     tgt.classList.remove("warn");
   }
   renderSettingsMode(st.mode);
@@ -289,7 +289,7 @@ function renderLive(st) {
 
 $("mic").onclick = toggleLive;
 
-/* استماع دائم للحالة — الجلسة قد بدأت من الزر العائم في أي لحظة */
+/* استماع دائم للحالة — الجلسة قد بدأت من أيقونة الـ tray في أي لحظة */
 whenReady(() => {
   setInterval(async () => {
     let st;

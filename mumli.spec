@@ -45,7 +45,7 @@ if TARGET == "windows":
 
 HIDDEN = [
     "app", "app.asr", "app.audio", "app.focus", "app.insert",
-    "app.sendinput", "app.commands", "app.formatters",
+    "app.sendinput", "app.commands", "app.formatters", "app.tray",
     "av", "sounddevice", "pyperclip",
     "numpy", "numpy.core._methods",
 ]
@@ -71,7 +71,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=BINARIES,
     datas=[
-        # الواجهة العربية (HTML/CSS/JS) + نافذة الإملاء العائمة
+        # الواجهة العربية (HTML/CSS/JS)
         (str(ROOT / "app" / "ui"), "app/ui"),
     ],
     hiddenimports=HIDDEN,
