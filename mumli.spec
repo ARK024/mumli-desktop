@@ -73,6 +73,8 @@ a = Analysis(
     datas=[
         # الواجهة العربية (HTML/CSS/JS)
         (str(ROOT / "app" / "ui"), "app/ui"),
+        # كلام التسخين: يُشغّل مسارات البث الكاملة قبل أول جملة حيّة
+        (str(ROOT / "app" / "warmup.wav"), "app"),
     ],
     hiddenimports=HIDDEN,
     hookspath=[],

@@ -134,12 +134,49 @@ def _boot(msg: str) -> None:
 class EngineCache:
     """نموذج واحد نشط في كل مرة (سلوك مُملي) — يُحمَّل عند الطلب ويُفرَّغ عند التبديل."""
 
-    def __init__(self, models_dir: Path, lib_path: Path | None = None, threads: int = 0):
+    def __init__(self, models_dir: Path, lib_path: Path | None = None,
+                 threads: int = 0, warm: bool = True):
         self.models_dir = models_dir
         self.lib_path = lib_path
         self.threads = threads or default_threads()
+        self.warm = warm
         self._engines: dict[str, Engine] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _warm(eng: Any, lang: str) -> None:
+        """تشغيل مسارات البث الكاملة مرة واحدة قبل أول جملة حيّة.
+
+        أول ترميز كامل على جهاز بطيء يلامس صفحات النموذج كلها ويُهيّئ
+        المسرّعات — قِيس **2.3–3.9 ث تأخّر لأول كلمة** (وقد تُسطَّح عيّنات).
+        نُشغّل نفس المسارات هنا في جلسة تُرمى: كلام (`app/warmup.wav`) +
+        سكتة (نهاية الجملة ورأس انتهازها) + إنهاء (التمرير النهائي واستبدال
+        الفقرات). المُحمَّل في الخلفية يجعل ذلك خارج وقت الانتظار كله.
+        """
+        import numpy as np
+
+        from app.asr import resolve_langs
+        from app.audio import load_audio
+
+        t0 = time.perf_counter()
+        try:
+            pcm = load_audio(resource_dir() / "app" / "warmup.wav")
+            s = eng.create_session(langs=resolve_langs(lang),
+                                   low_cpu=default_low_cpu())
+            try:
+                for _ in s.push(pcm):
+                    pass
+                # سكتة ≥3.5 ث: عتبة الصمت (75 إطار = 3 ث + تعليق الـVAD)
+                # تُطلق نهاية الجملة والالتزام ورأس انتهاز الجملة.
+                for _ in s.push(np.zeros(SAMPLE_RATE * 4, dtype=np.float32)):
+                    pass
+                for _ in s.finish():
+                    pass
+            finally:
+                s.close()
+            _boot(f"تسخين المحرّك ({time.perf_counter() - t0:.2f}s)")
+        except Exception as ex:  # noqa: BLE001 — تسخين تحسّني لا يُفشل التحميل
+            _boot(f"تسخين المحرّك مُتجاهل ({ex})")
 
     def get(self, lang: str) -> Engine:
         if lang not in LANG_MODELS:
@@ -159,6 +196,8 @@ class EngineCache:
                     threads=self.threads,
                 )
                 _boot(f"المحرّك + numpy جاهزان ({time.perf_counter() - t0:.2f}s)")
+                if self.warm:
+                    self._warm(eng, lang)
                 self._engines[lang] = eng
             return eng
 
@@ -238,6 +277,9 @@ class LiveDictation:
         # RLock لا Lock: `stop()` و`start()` يستدعيان `state()` وهما يحملان
         # القفل نفسه — Lock عادي يُعلّق الخيط للأبد (رُصد فعلاً في الاختبار).
         self._lock = threading.RLock()
+        # قفل منفصل لتبديل اللغة: التحميل البطيء يحدث خارج `self._lock`
+        # (حتى لا يسكت خيط المعالجة) مع منع تبديلين متزامنين.
+        self._switch_lock = threading.Lock()
         self._session = None
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=100)
         self._worker: threading.Thread | None = None
@@ -325,36 +367,51 @@ class LiveDictation:
             pass
 
     def switch_lang(self, lang: str) -> bool:
-        """تبديل لغة الجلسة أثناء الكلام (عند تبديل الوضع) — يستبدل الجلسة
-        ويُبقي الطابور وخيط العامل. التبديل تحت نفس قفل العامل، فما يُدفع
-        للقطة التالية يذهب للجلسة الجديدة بلا تداخل ولا فقدان للنص المُلتزم.
+        """تبديل لغة الجلسة أثناء الكلام — النموذج يُحمَّل خارج قفل العامل.
+
+        كان التحميل داخل القفل فيسكت خيط المعالجة عن الصوت طوال تحميل
+        النموذج (1.6–6.8 ث على جهاز بطيء) → يتراكم الطابور → قِيس تأخّر
+        5.6–15.4 ث وعيّنات مهجورة. الآن: التحميل والتجهيز خارج القفل
+        (العامل يواصل دفع الصوت إلى الجلسة القديمة)، ثم استبدال فوري.
         """
-        with self._lock:
+        with self._switch_lock:  # يمنع تبديلين متزامنين (زر واجهة + أمر صوتي)
             if not self.active or lang == self._lang:
                 return False
             try:
-                engine = self.engines.get(lang)
+                # بطيء (تحميل النموذج + تسخينه) — خارج قفل العامل عمدًا:
                 from app.asr import resolve_langs
 
+                engine = self.engines.get(lang)
                 new = engine.create_session(
                     langs=resolve_langs(lang), low_cpu=default_low_cpu()
                 )
-                old, self._session = self._session, new
-                self._lang = lang
-                self.partial = []
-                if old is not None:
-                    try:
-                        old.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                print(
-                    f"[vk] لغة الجلسة ← {lang} (تبديل الوضع أثناء الكلام)",
-                    flush=True,
-                )
-                return True
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] تعذّر تبديل لغة الجلسة: {ex}", flush=True)
                 return False
+            with self._lock:
+                # إعادة الفحص: لعلّ الإملاء أُوقف أو اللغة تبدّلت أثناء التحميل
+                if not self.active or lang == self._lang:
+                    old, stale = None, new
+                else:
+                    old, self._session = self._session, new
+                    self._lang = lang
+                    self.partial = []
+                    stale = None
+            # خارج القفل: العامل يقرأ `_session` تحت القفل فقط، فلا يملك
+            # أحد الجلستين الآن — الإغلاق هنا لا يُعطّل دفع الصوت.
+            for done in (old, stale):
+                if done is not None:
+                    try:
+                        done.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if stale is not None:
+                return False
+            print(
+                f"[vk] لغة الجلسة ← {lang} (تبديل الوضع أثناء الكلام)",
+                flush=True,
+            )
+            return True
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -1320,6 +1377,16 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     def _on_loaded(*_a: Any) -> None:
         _boot("الواجهة حُمِّلت (WebView2 جاهز)")
 
+        # تحميل النموذج + تسخينه في الخلفية: زر «بدء» يصبح فوريًا بدل
+        # انتظار التحميل داخل خيط الواجهة (كان يُجمّد النافذة 1.6–6.8 ث).
+        def _preload() -> None:
+            try:
+                api.engines.get(api.current_lang)
+            except Exception as ex:  # noqa: BLE001
+                print(f"[boot] التحميل المسبق فشل: {ex}", flush=True)
+
+        threading.Thread(target=_preload, daemon=True, name="mumli-preload").start()
+
     window.events.loaded += _on_loaded
 
     if autotest:  # وضع الاختبار: بدء تفريغ تلقائي من الواجهة بعد تحميلها (بدون نافذة اختيار)
@@ -1457,7 +1524,9 @@ def run_cli(path: str, lang: str, models_dir: Path, lib_path: Path | None,
         from app.asr import default_beam, resolve_langs
         from app.audio import load_audio
 
-        engines = EngineCache(models_dir, lib_path)
+        # بلا تسخين: تفريغ الملف يمسّ النموذج بنفسه فلا فائدة من تشغيل
+        # مسارات البث مسبقًا (يُضيف ثوانٍ بلا مقابل في مسار CLI/CI).
+        engines = EngineCache(models_dir, lib_path, warm=False)
         print(f"الملف: {path}\nاللغة: {lang}", flush=True)
         print(f"النظام: {os.cpu_count()} منطقي | خيوط المحرّك: {engines.threads} | "
               f"beam={default_beam()} | langs={resolve_langs(lang) or 'auto'} | "
