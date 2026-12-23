@@ -1,11 +1,15 @@
-# ⚠️ هذا الملف مرآة لـ `.github/workflows/windows.yml`
+# ⚠️ نسخة محتوى `.github/workflows/windows.yml` — الصقها يدويًا لتحديث الخط.
 #
-# تكامل GitHub المتصل بـ Lightning لا يملك صلاحية `workflows`، فلا يستطيع
-# دفع ملفات CI إلى `.github/workflows/`. لذا المحتوى هنا، ويُنسخ مرة واحدة إلى:
-#   https://github.com/ARK024/mumli-desktop/new/main?filename=.github/workflows/windows.yml
-# (افتح الملف الخام: https://raw.githubusercontent.com/ARK024/mumli-desktop/main/ci/windows.yml )
+# التوكن المتصل بـ GitHub لا يملك صلاحية `workflows` فيُرفض دفع هذا المسار
+# مباشرة (`remote rejected ... without workflows permission`). لذا:
+#   1. افتح: https://github.com/ARK024/mumli-desktop/blob/main/ci/windows.yml
+#   2. انسخ المحتوى كاملًا (Raw) → الصقه في:
+#      https://github.com/ARK024/mumli-desktop/edit/main/.github/workflows/windows.yml
+#   3. احفظ (Commit) — ومن بعده يعمل الخط الجديد تلقائيًا مع كل دفع.
 #
-# بعد النسخ يعمل البناء تلقائيًا مع كل دفع.
+# الخطوات: بناء + تفريغ عيّنة + فحص ذاتي (مصدر) → تغليف → فحص الحزمة →
+# تفريغ مجمّع + فحص السجل → فحص ذاتي مجمّع (Mumli.exe --selftest) →
+# اختبار إملاء صق عبر sendinput (غير حاسم) → رفع النسخة.
 
 name: بناء نسخة ويندوز
 
@@ -71,6 +75,14 @@ jobs:
           python main.py --transcribe tests/sample_ar.mp3
           if ($LASTEXITCODE -ne 0) { throw "فشل التفريغ على ويندوز (رمز $LASTEXITCODE)" }
 
+      # --- فحص ذاتي من المصدر: محرّك + أوامر + إملاء حيّ + بوابة تبديل بطيء ---
+      # البوابة تُحاكي تحميل نموذج بطيء (2ث) وتأكد أن الصوت لا يتجمّد (تأخر <1.5ث)
+      - name: الفحص الذاتي (مصدر)
+        shell: pwsh
+        run: |
+          python -m app.selftest
+          if ($LASTEXITCODE -ne 0) { throw "الفحص الذاتي فشل (رمز $LASTEXITCODE)" }
+
       - name: حساب رقم الإصدار
         id: ver
         shell: pwsh
@@ -110,6 +122,47 @@ jobs:
       - name: التحقق من النص العربي في النتيجة
         shell: pwsh
         run: python tests/check_log.py dist/mumli-desktop/mumli.log --exit-code ${{ env.FROZEN_EXIT }}
+
+      # --- الفحص ذاته على النسخة المجمّعة (Mumli.exe --selftest بلا واجهة) ---
+      - name: الفحص الذاتي (نسخة مجمّعة)
+        shell: pwsh
+        run: |
+          $report = "dist\mumli-desktop\selftest-report.txt"
+          if (Test-Path $report) { Remove-Item $report }
+          $p = Start-Process -FilePath "dist\mumli-desktop\Mumli.exe" -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw "انتهت مهلة الفحص الذاتي" }
+          Write-Host "رمز الخروج: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "الفحص الذاتي على النسخة المجمّعة فشل (رمز $($p.ExitCode))" }
+          if (-not (Test-Path $report)) { throw "لم يُنشأ selftest-report.txt" }
+          Get-Content $report -Encoding utf8
+
+      # --- اختبار حيّ اختياري: لصق فعلي عبر sendinput إلى نافئة Notepad ---
+      # غير حاسم (continue-on-error): أتمتة الواجهة قد تختلف على عدّة CI،
+      # وفحوصات الإملاء الحيّ الحرجة تغطيها بوابة «مصدر» أعلاه.
+      - name: اختبار الإملاء الصق (vk) — غير حاسم
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Start-Process notepad | Out-Null
+          Start-Sleep 3
+          $log = "dist\mumli-desktop\mumli.log"
+          if (Test-Path $log) { Remove-Item $log }
+          $audio = "$PWD\tests\sample_ar.mp3"
+          $p = Start-Process -FilePath "dist\mumli-desktop\Mumli.exe" `
+            -ArgumentList "--autotest-vk",$audio,"--autotest-focus","Untitled - Notepad" -PassThru
+          $deadline = (Get-Date).AddSeconds(300)
+          $done = $false
+          while ((Get-Date) -lt $deadline -and -not $done) {
+            Start-Sleep 5
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern "replace:" -Quiet)) { $done = $true }
+          }
+          if ($done) { Write-Host "✓ وصل علامة الاكتمال" } else { Write-Host "⚠ انتهت المهلة قبل الاكتمال" }
+          taskkill /PID $p.Id /T /F 2>$null
+          if (-not (Test-Path $log)) { throw "لا سجل بعد" }
+          Get-Content $log -Encoding utf8
+          python tests/check_vk_log.py $log
+          if ($LASTEXITCODE -ne 0) { throw "سجل الإملاء الصق غير مكتمل" }
+          Stop-Process -Name notepad -Force -ErrorAction SilentlyContinue
 
       - name: إظهار حجم ملف التوزيع
         shell: pwsh
