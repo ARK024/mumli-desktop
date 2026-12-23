@@ -199,6 +199,32 @@ def default_threads() -> int:
     return n if n <= 3 else max(2, n // 2)
 
 
+def default_low_cpu() -> int:
+    """وضع توفير المعالج لجلسات البث المباشر — يُتجاوز بـ `MUMLI_LOW_CPU`.
+
+    يفعله المحرّك `low_cpu` في الجلسة: يضاعف الفترة بين إعادة الترميز
+    السياقية الكاملة (320ms ← 640ms صوت)، ويضيّق نافذة كشف نهاية الجملة
+    (30s ← 10s)، ويبقى الجشِع لكل تمرير — أي **عدم تغيير لدقة النص
+    النهائي** (قِيس: مخرجات متطابقة حرفًا بحرف مع وبلا الوضع).
+
+    الفرق المقيس على عيّنة 19s (خيوط=2، beam=1):
+
+        low_cpu=0 → RTF 0.37–0.41 | أول التزام 4.45s
+        low_cpu=1 → RTF 0.21–0.23 | أول التزام 2.46s   (≈1.7x أسرع)
+
+    المطلوب على جهاز بطيء: RTF أقل من 1 وإلا تراكم التأخّر خلف الكلام
+    السريع (الذي يشعر به المستخدم كـ«2–4.5 ث»). يُعطَّل بـ `MUMLI_LOW_CPU=0`
+    لقياس المقارنة يدويًا.
+    """
+    env = os.environ.get("MUMLI_LOW_CPU", "").strip()
+    if env:
+        try:
+            return 1 if int(env) else 0
+        except ValueError:
+            pass
+    return 1
+
+
 # --------------------------------------------------------------------------- #
 #  الإملاء المباشر: مايك → طابور → محرك → حالة للواجهة
 # --------------------------------------------------------------------------- #
@@ -238,7 +264,9 @@ class LiveDictation:
         engine = self.engines.get(lang)
         from app.asr import resolve_langs
 
-        self._session = engine.create_session(langs=resolve_langs(self._lang))
+        self._session = engine.create_session(
+            langs=resolve_langs(self._lang), low_cpu=default_low_cpu()
+        )
         self._queue = queue.Queue(maxsize=100)
         self.active = True
         self.started_at = time.time()
@@ -308,7 +336,9 @@ class LiveDictation:
                 engine = self.engines.get(lang)
                 from app.asr import resolve_langs
 
-                new = engine.create_session(langs=resolve_langs(lang))
+                new = engine.create_session(
+                    langs=resolve_langs(lang), low_cpu=default_low_cpu()
+                )
                 old, self._session = self._session, new
                 self._lang = lang
                 self.partial = []
@@ -672,7 +702,13 @@ class Api:
             target=self._writer_loop, daemon=True, name="mumli-writer"
         )
         self._writer_thread.start()
-        print("[vk] بدء الإملاء المتواصل ✓", flush=True)
+        from app.asr import default_beam
+
+        print(
+            f"[vk] بدء الإملاء المتواصل ✓ "
+            f"(beam={default_beam()} low_cpu={default_low_cpu()})",
+            flush=True,
+        )
         return st
 
     def _stop_writer(self) -> None:
