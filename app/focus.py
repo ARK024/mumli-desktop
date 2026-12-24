@@ -262,11 +262,25 @@ class ForegroundTracker(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
 
+    @staticmethod
+    def _alive(handle: Any) -> bool:
+        """هل النافئة موجودة فعليًا — `last` قد يبقى محفوظًا بعد إغلاق نافئته."""
+        if not handle:
+            return False
+        if _is_win:
+            try:
+                return bool(_user32().IsWindow(handle))
+            except Exception:  # noqa: BLE001
+                return True  # تعذّر الفحص: نثق بالمعرّف ونترك الفشل لـ`restore`
+        return True
+
     def target_for(self, captured: Any) -> Any:
         """النافئة المناسبة للكتابة: المُلتقطة إن كانت صالحة، وإلا آخر نافئة لنا."""
-        if captured and not is_own(captured, self.own_prefixes):
+        if captured and self._alive(captured) and not is_own(captured, self.own_prefixes):
             return captured
-        return self.last
+        if self.last and self._alive(self.last) and not is_own(self.last, self.own_prefixes):
+            return self.last
+        return None
 
 
 def activate_by_name(name: str) -> bool:

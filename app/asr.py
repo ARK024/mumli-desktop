@@ -239,10 +239,15 @@ class Engine:
         pcm: np.ndarray,
         langs: str | None = None,
         beam: int | None = None,
-        chunk_seconds: float = 30.0,
+        chunk_seconds: float = 5.0,
         progress: Callable[[float], None] | None = None,
     ) -> str:
-        """تفريغ مقطع صوتي كامل (float32 16kHz mono) إلى نص."""
+        """تفريغ مقطع صوتي كامل (float32 16kHz mono) إلى نص.
+
+        `chunk_seconds` = دفعة الدفع للفحص بين كل دفعة والدفعة التالية —
+        المحرّك لا يرمي قطعة قبل أن يكتمل حدودها، والدفع الصغير (5 ث)
+        يجعل النص والتقدّم يتدفّقان مبكرًا بدل جمود أول30 ث على جهاز بطيء.
+        """
         if beam is None:
             beam = default_beam()
         pcm = _as_float32_mono(pcm)

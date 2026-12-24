@@ -159,6 +159,8 @@ class EngineCache:
         from app.audio import load_audio
 
         t0 = time.perf_counter()
+        # خيط تحسيني: أدنى أولوية حتى لا يسابق صوت الإملاء الحيّ على النواة
+        _set_thread_priority(_THREAD_BELOW_NORMAL)
         try:
             pcm = load_audio(resource_dir() / "app" / "warmup.wav")
             s = eng.create_session(langs=resolve_langs(lang),
@@ -177,10 +179,18 @@ class EngineCache:
             _boot(f"تسخين المحرّك ({time.perf_counter() - t0:.2f}s)")
         except Exception as ex:  # noqa: BLE001 — تسخين تحسّني لا يُفشل التحميل
             _boot(f"تسخين المحرّك مُتجاهل ({ex})")
+        finally:
+            _set_thread_priority(0)
 
     def get(self, lang: str) -> Engine:
         if lang not in LANG_MODELS:
             raise ValueError(f"لغة غير مدعومة: {lang}")
+        # مسار سريع بلا قفل: المحرّك يُسجَّل في القاموس **بعد** تسخينه، فمن
+        # وُجد فمحفوظ ومسخّن. بدون هذا كان بدء الإملاء ينتظر خلف تسخين لغة
+        # أخرى يجري في الخلفية (القفل يُمسك أثناء التسخين كله).
+        cached = self._engines.get(lang)
+        if cached is not None:
+            return cached
         with self._lock:
             eng = self._engines.get(lang)
             if eng is None:
@@ -264,6 +274,73 @@ def default_low_cpu() -> int:
     return 1
 
 
+# -------------------------- أولويات المعالج (ويندوز) ------------------------- #
+_ABOVE_NORMAL_CLASS = 0x00008000
+_THREAD_ABOVE_NORMAL = 1    # THREAD_PRIORITY_ABOVE_NORMAL
+_THREAD_BELOW_NORMAL = -1   # THREAD_PRIORITY_BELOW_NORMAL
+
+
+def _set_thread_priority(prio: int) -> bool:
+    """أولوية الخيط الجاري (1=أعلى من العادي، -1=أدنى) — no-op على غير ويندوز.
+
+    خيوط الإملاء (العامل + الكتابة) أعلى من خيوط التحسين (التسخين)، فلا يسرق
+    التسخين أنوية المعالج من الصوت على جهاز بطيء بناولين — قِيس: تأخّر19 ث
+    في أول جلسة كان يتقاطع فيها تسخين اللغتين مع الكلام.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        k.GetCurrentThread.argtypes = []
+        k.GetCurrentThread.restype = ctypes.c_void_p
+        k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        k.SetThreadPriority.restype = ctypes.c_bool
+        return bool(k.SetThreadPriority(k.GetCurrentThread(), prio))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _get_process_priority() -> int | None:
+    """أولوية عملية Mumli الحالية (للإرجاع عند الإيقاف) أو None."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.argtypes = []
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.GetPriorityClass.argtypes = [ctypes.c_void_p]
+        k.GetPriorityClass.restype = ctypes.c_uint32
+        got = int(k.GetPriorityClass(k.GetCurrentProcess()))
+        return got or None  # 0 = فشل — لا نُعيد فئة غير صالحة
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _set_process_priority(cls: int | None) -> bool:
+    """ضبط أولوية عملية Mumli — تُرفع أثناء الإملاء وتُستعاد عند الإيقاف.
+
+    الأولوية تشمل كل خيوط العملية بما فيها خيوط محرّك Rust، فتنافس WebView2
+    (عملية منفصلة) والتسخين يميل لصالح فك ترميز الصوت أولًا.
+    """
+    if cls is None or not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.argtypes = []
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k.SetPriorityClass.restype = ctypes.c_bool
+        return bool(k.SetPriorityClass(k.GetCurrentProcess(), int(cls)))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # --------------------------------------------------------------------------- #
 #  الإملاء المباشر: مايك → طابور → محرك → حالة للواجهة
 # --------------------------------------------------------------------------- #
@@ -281,7 +358,7 @@ class LiveDictation:
         # (حتى لا يسكت خيط المعالجة) مع منع تبديلين متزامنين.
         self._switch_lock = threading.Lock()
         self._session = None
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=100)
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=300)  # 30 ث صوت: يتسع لذروة تحميل بلا هدر عيّنات
         self._worker: threading.Thread | None = None
         self._stream = None
         self._lang = "ar"
@@ -295,21 +372,29 @@ class LiveDictation:
         self.dropped = 0       # عيّنات أُهملت لأن الطابور امتلئ (صوت مفقود = كلمات ناقصة)
         self.lag = 0.0         # ثوانٍ بين التقاط الصوت ومعالجته الآن
         self.max_lag = 0.0     # أسوأ تأخر في الجلسة
+        self.max_queued = 0    # أقصى طابور بلغه — إن كبر فقد تراكم الصوت قبل الهدر
+        # نص مُلتزم جديد بقفله الخاص: خيط الكتابة لا ينتظر جلسة فك الترميز
+        # (كان `drain_new_text` يأخذ قفل العامل نفسه الذي يحمله `push`
+        # الثقيل ثوانيَ على جهاز بطيء — النص يتأخّر عن الصوت دون داعٍ).
+        self._new_lock = threading.Lock()
+        self._prio_prev: int | None = None  # أولوية العملية قبل رفعها للإملاء
 
     # ------------------------------ التحكم ----------------------------- #
     def _prepare(self, lang: str) -> None:
         """تجهيز جلسة + طابور + خيط العامل (تُفترض قفل `self._lock`)."""
         self._lang = lang
         self.committed, self.partial, self.error = [], [], None
-        self._new = []
+        with self._new_lock:
+            self._new = []
         self.dropped, self.lag, self.max_lag = 0, 0.0, 0.0
+        self.max_queued = 0
         engine = self.engines.get(lang)
         from app.asr import resolve_langs
 
         self._session = engine.create_session(
             langs=resolve_langs(self._lang), low_cpu=default_low_cpu()
         )
-        self._queue = queue.Queue(maxsize=100)
+        self._queue = queue.Queue(maxsize=300)  # 30 ث صوت: يتسع لذروة تحميل بلا هدر عيّنات
         self.active = True
         self.started_at = time.time()
 
@@ -327,6 +412,9 @@ class LiveDictation:
                     pass  # قفزات صغيرة متسامحة
                 try:
                     self._queue.put_nowait((time.time(), indata[:, 0].copy()))
+                    q = self._queue.qsize()
+                    if q > self.max_queued:
+                        self.max_queued = q
                 except queue.Full:
                     # صوت مفقود = كلمات ناقصة — نُعِد العدّ بدل الصمت
                     self.dropped += 1
@@ -338,6 +426,10 @@ class LiveDictation:
                 blocksize=block, callback=_on_audio,
             )
             self._stream.start()
+        # أثناء الإملاء: عملية Mumli أعلى أولوية من WebView2 والتسخين —
+        # كل خيوطها (بما فيها خيوط محرّك Rust) تفوز في نزاع الأنوية.
+        self._prio_prev = _get_process_priority()
+        _set_process_priority(_ABOVE_NORMAL_CLASS)
         return self.state()
 
     def start_simulated(self, lang: str, pcm: np.ndarray) -> dict[str, Any]:
@@ -349,6 +441,8 @@ class LiveDictation:
             self._worker = threading.Thread(target=self._run, daemon=True)
             self._worker.start()
         threading.Thread(target=self._feed_sim, args=(pcm,), daemon=True).start()
+        self._prio_prev = _get_process_priority()
+        _set_process_priority(_ABOVE_NORMAL_CLASS)
         return self.state()
 
     def _feed_sim(self, pcm: np.ndarray) -> None:
@@ -454,9 +548,13 @@ class LiveDictation:
                 self._session = None
         from app.asr import words_to_text
 
+        if self._prio_prev is not None:
+            _set_process_priority(self._prio_prev)  # نُرجع الأولوية كم كانت
+            self._prio_prev = None
         print(
             f"[diag] تشخيص: تأخر أقصى={max(self.max_lag, self.lag):.2f}s | "
             f"عيّنات مهجورة={self.dropped} (كل عيّنة 0.1s صوت) | "
+            f"أقصى طابور={self.max_queued} | "
             f"محرَّر={len(words_to_text(self.committed))} حرف",
             flush=True,
         )
@@ -464,6 +562,7 @@ class LiveDictation:
 
     # ------------------------------ التشغيل ---------------------------- #
     def _run(self) -> None:
+        _set_thread_priority(_THREAD_ABOVE_NORMAL)  # خيط المعالجة يسبق غيره
         while True:
             item = self._queue.get()
             if item is None:
@@ -495,7 +594,8 @@ class LiveDictation:
             # نص جديد يُكتب مباشرة في التطبيق — يُصرَف فورًا لا عند الإيقاف
             chunk = words_to_text(words)
             if chunk:
-                self._new.append(chunk)
+                with self._new_lock:
+                    self._new.append(chunk)
             self.partial = []
         elif t == "replace":
             # إعادة صياغة (tinypar) لما كُتب أصلًا — لا نُعيد إرساله وإلا تكرّر
@@ -505,8 +605,12 @@ class LiveDictation:
             self.partial = list(ev.get("open", [])) + list(ev.get("tail", []))
 
     def drain_new_text(self) -> str:
-        """يأخذ النص المُلتزم الذي لم يُكتب بعد ويُفرغ الطابور (بدون قفل طويل)."""
-        with self._lock:
+        """يأخذ النص المُلتزم الذي لم يُكتب بعد ويُفرغ الطابور.
+
+        بقفله الخاص لا ينتظر خيط الكتابة حتى ينتهي `push` من فك ترميز دفعة
+        (كان القفل المشترك يُبطئ الكتابة كلما كان المحرّك مشغولًا).
+        """
+        with self._new_lock:
             if not self._new:
                 return ""
             text = "".join(self._new)
@@ -593,6 +697,9 @@ class Api:
         self._fmt: str = ""          # صيغة كود معلّقة (camelCase…) للمقطع التالي
         self._fmt_until = 0.0        # صلاحية الصيغة (ثوانٍ)
         self._lag_warned = False
+        # نص مؤجَّل: الهدف لم يستقبل التركيز — يُعاد كل دورة ثم يُلغى بعد 3 ث
+        # (بدل الكتابة في أي نافئة عشوائية مركّزة — قِيس:66 حرفًا في تطبيق خاطئ)
+        self._deferred: list[tuple[float, str]] = []
         self._state: dict[str, Any] = {"phase": "idle", "progress": 0.0, "text": "", "error": None}
 
     def set_lang(self, lang: str) -> bool:
@@ -734,6 +841,7 @@ class Api:
         self._focus_warned = False
         self._discard_writes = False
         self._lag_warned = False
+        self._deferred = []
         self._cmd_buf = ""
         self._cmd_pending = ""
         self._cmd_run = None
@@ -800,15 +908,34 @@ class Api:
         stop = self._writer_stop
         if stop is None:
             return
+        _set_thread_priority(_THREAD_ABOVE_NORMAL)  # الكتابة تسبق الخلفية
         while not stop.is_set():
             try:
                 self._check_lag()
+                self._flush_deferred(focus, insert)
                 text = self.live.drain_new_text()
                 if text:
                     self._write(text, focus, insert)
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] خطأ في خيط الكتابة: {ex}", flush=True)
             stop.wait(0.1)
+
+    def _flush_deferred(self, focus: Any, insert: Any) -> None:
+        """إعادة محاولة النصوص المؤجَّلة — تُلغى بعد 3 ث إن لم يصل هدفها.
+
+        النص يبقى محفوظًا لا ضائعًا: إن عاد التركيز للتطبيق الصحيح (أو صار
+        أمامه تطبيق عادي) كُتب فورًا؛ وإن بقي الهدف معطّلًا أُلغي بدل أن
+        يذهب لنوافئ عشوائية.
+        """
+        if not self._deferred:
+            return
+        now = time.time()
+        pending, self._deferred = self._deferred, []
+        for t0, text in pending:
+            if now - t0 > 3.0:
+                print("[vk] أُلغي نص — تعذّر الوصول لهدفه:", text[:40], flush=True)
+                continue
+            self._write(text, focus, insert, allow_defer=False)
 
     def _check_lag(self) -> None:
         """إن تأخر المحرّك عن الصوت نُنبّه مرة واحدة (فقد كلمات = دقة أقل)."""
@@ -900,13 +1027,16 @@ class Api:
         self._cmd_timer = timer
         timer.start()
 
-    def _write(self, text: str, focus: Any, insert: Any) -> None:
+    def _write(self, text: str, focus: Any, insert: Any, allow_defer: bool = True) -> None:
         """كتابة النص حيث يجب أن يذهب — يتصرّف كلوحة مفاتيح حقيقية.
 
         - المركّز تطبيق عادي → نكتب فيه **دون** لمس التركيز (لا نسرقه منه).
         - المركّز إحدى نوافئنا أو لا شيء → نعيد التركيز للتطبيق الذي بدأنا
           عنده ثم نكتب (هذا هو الحال الحرج: استحوذت نافئتنا على التركيز،
           أو أغلق المستخدم نافئته).
+        - تعذّرت إعادة التركيز → النص **مؤجَّل** لا يُهمل ولا يذهب لتطبيق
+          آخر: يُعاد كل دورة حتى يصل هدفه ويُلغى بعد 3 ث (كان يُكتب في أي
+          نافئة مركّزة — قِيس:66 حرفًا في تطبيق خاطئ).
         """
         with self._write_lock:
             if self._discard_writes:
@@ -917,6 +1047,10 @@ class Api:
             if not fg or focus.is_own(fg, OWN_TITLES):
                 dest = self._fg
                 if not dest:
+                    if allow_defer:
+                        self._deferred.append((time.time(), text))
+                        print("[vk] لا هدف الآن — أُجّل النص:", text[:40], flush=True)
+                        return
                     print("[vk] لا هدف ولا تطبيق مركّز — أُهمل النص:", text[:40], flush=True)
                     return
                 if fg != dest:
@@ -924,6 +1058,12 @@ class Api:
                         if not self._focus_warned:
                             self._focus_warned = True
                             print(f"[vk] تعذّر إعادة التركيز إلى {dest!r}", flush=True)
+                        if allow_defer:
+                            self._deferred.append((time.time(), text))
+                            print("[vk] أُجّل النص بانتظار التركيز:", text[:40], flush=True)
+                            return
+                        print("[vk] أُلغي نص — الهدف لا يستقبل التركيز:", text[:40], flush=True)
+                        return
                     time.sleep(0.08)
             if self._mode == "command":
                 # وضع الأوامر: لا نكتب النص بل نُطابقه بجدول الأوامر
@@ -1087,6 +1227,7 @@ class Api:
         text = self.live.drain_new_text()
         if text:
             self._write(text, focus, insert)
+        self._flush_deferred(focus, insert)  # فرصة أخيرة للمؤجَّل قبل تصفير الهدف
         fg, self._fg = self._fg, None
         self._tray_recording(False)
         self._tray_notify("انتهى الإملاء", f"كُتب {self._typed} حرف")
@@ -1143,6 +1284,7 @@ class Api:
         st = self.live.stop()
         self._stop_writer()
         self.live.drain_new_text()  # نُفرّغ حتى لا يكتبه الخيط التالي
+        self._deferred = []  # الإلغاء يسقط المؤجَّل أيضًا
         self._fg = None
         self._tray_recording(False)
         print("[vk] إلغاء الإملاء", flush=True)
