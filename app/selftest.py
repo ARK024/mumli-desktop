@@ -168,11 +168,13 @@ def _check_transcribe(
         return
     from app.audio import load_audio
 
+    from app.asr import resolve_langs
+
     pcm = load_audio(sample)
     dur = pcm.size / 16000.0
     eng = cache.get("ar")  # warm=True: يُشغّل التسخين أيضًا ويثبت مساره
     t0 = time.perf_counter()
-    text = eng.transcribe(pcm)
+    text = eng.transcribe(pcm, langs=resolve_langs("ar"))
     dt = time.perf_counter() - t0
     ok = text.startswith("مرحبا")
     status = "✓" if ok else "✗"

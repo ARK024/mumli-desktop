@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.asr import Engine  # noqa: E402
+from app.asr import Engine, resolve_langs  # noqa: E402
 from app.audio import load_audio  # noqa: E402
 
 
@@ -42,7 +42,7 @@ def main() -> None:
             last[0] = p
             print(f"  تقدّم {int(p * 100)}%")
 
-    text = engine.transcribe(pcm, progress=on_progress)
+    text = engine.transcribe(pcm, langs=resolve_langs("ar"), progress=on_progress)
     elapsed = time.time() - t0
     print(f"\n=== النص المفرَّغ ({elapsed:.2f}s) ===\n{text}\n")
     engine.close()
