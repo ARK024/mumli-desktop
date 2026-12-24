@@ -139,6 +139,9 @@ jobs:
       # --- اختبار حيّ اختياري: لصق فعلي عبر sendinput إلى نافئة Notepad ---
       # غير حاسم (continue-on-error): أتمتة الواجهة قد تختلف على عدّة CI،
       # وفحوصات الإملاء الحيّ الحرجة تغطيها بوابة «مصدر» أعلاه.
+      # ⚠️ `-ArgumentList` بمصفوفة يjoin العناصر بمسافات **دون** تطبيق اقتباس
+      # فكان العنوان "Untitled - Notepad" يُقسَّم لحرفين ويفشل argparse
+      # (`unrecognized arguments: - Notepad`). نمرّر سطر الأوامر كنص واحد.
       - name: اختبار الإملاء الصق (vk) — غير حاسم
         continue-on-error: true
         shell: pwsh
@@ -148,8 +151,9 @@ jobs:
           $log = "dist\mumli-desktop\mumli.log"
           if (Test-Path $log) { Remove-Item $log }
           $audio = "$PWD\tests\sample_ar.mp3"
+          $argLine = "--autotest-vk `"$audio`" --autotest-focus `"Untitled - Notepad`""
           $p = Start-Process -FilePath "dist\mumli-desktop\Mumli.exe" `
-            -ArgumentList "--autotest-vk",$audio,"--autotest-focus","Untitled - Notepad" -PassThru
+            -ArgumentList $argLine -PassThru
           $deadline = (Get-Date).AddSeconds(300)
           $done = $false
           while ((Get-Date) -lt $deadline -and -not $done) {
