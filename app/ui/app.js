@@ -34,6 +34,8 @@ if (!window.pywebview) {
       cancel: async () => true,
       copy_text: async () => true,
       save_text: async () => "/home/user/مُملي-نص.txt",
+      save_srt: async () => "/home/user/مُملي-ترجمة.srt",
+      set_speed: async () => true,
       live_start: async () => ({ active: true, committed: "", partial: "", seconds: 0 }),
       live_state: async () => ({ active: true, committed: "مرحبا بكم في برنامج مملي ", partial: "للكمبيوتر", seconds: 5, error: null }),
       live_stop: async () => ({ active: false, committed: "مرحبا بكم في برنامج مملي للكمبيوتر", partial: "", seconds: 0, error: null }),
@@ -192,6 +194,8 @@ function startPolling() {
       $("result").hidden = false;
       $("text").value = st.text || "";
       $("text").scrollTop = 0;
+      const srtBtn = $("save-srt");
+      if (srtBtn) srtBtn.hidden = !st.has_srt;
       if (!st.text) showError("error", "لم يُعثر على كلام في هذا الملف.");
     } else if (st.phase === "error") {
       clearInterval(pollTimer);
@@ -225,6 +229,13 @@ $("save").onclick = async () => {
   if (!res) return;
   if (res.startsWith("خطأ")) showError("error", res);
   else { showError("error", null); flash($("save"), "✓ حُفظ"); }
+};
+
+$("save-srt").onclick = async () => {
+  const res = await api().save_srt();
+  if (!res) return;
+  if (res.startsWith("خطأ")) showError("error", res);
+  else { showError("error", null); flash($("save-srt"), "✓ حُفظت"); }
 };
 
 /* =========================== الإملاء المباشر =========================== */
@@ -326,20 +337,55 @@ whenReady(async () => {
         sel.appendChild(o);
       });
     }
-    /* اللغة المحفوظة من التشغيل السابق */
+    /* اللغة والسرعة المحفوظتان من التشغيل السابق */
     if (info.lang) $("lang").value = info.lang;
+    if (info.speed) renderSettingsSpeed(info.speed);
     if (info.models_dir) $("set-models").textContent = info.models_dir;
   } catch {}
 });
 
 /* ============================== إعدادات ============================== */
 function renderSettingsMode(mode) {
-  document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
+  function renderSettingsSpeed(speed) {
+  document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
+    const on = b.dataset.speed === speed;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", String(on));
+  });
+}
+
+document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
+  b.onclick = async () => {
+    try {
+      const ok = await api().set_speed(b.dataset.speed);
+      if (ok) renderSettingsSpeed(b.dataset.speed);
+    } catch {}
+  };
+});
+
+document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
     const on = b.dataset.mode === mode;
     b.classList.toggle("on", on);
     b.setAttribute("aria-checked", String(on));
   });
 }
+
+function renderSettingsSpeed(speed) {
+  document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
+    const on = b.dataset.speed === speed;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", String(on));
+  });
+}
+
+document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
+  b.onclick = async () => {
+    try {
+      const ok = await api().set_speed(b.dataset.speed);
+      if (ok) renderSettingsSpeed(b.dataset.speed);
+    } catch {}
+  };
+});
 
 document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
   b.onclick = async () => {

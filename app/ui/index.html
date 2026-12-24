@@ -87,6 +87,7 @@
       <div class="actions">
         <button id="copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
         <button id="save"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كملف .txt</span></button>
+        <button id="save-srt" hidden><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كترجمة .srt</span></button>
         <button id="again" class="ghost"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span class="t">تفريغ ملف آخر</span></button>
       </div>
     </div>
@@ -148,6 +149,21 @@
           </button>
           <button class="seg-btn" data-mode="code" role="radio" aria-checked="false" title="إنجليزي + رموز ومفاتيح المحرر وصيغ الكود">
             <svg class="ic" aria-hidden="true"><use href="#i-keyboard"/></svg><span class="t"> كود</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label" id="lbl-speed">سرعة التحويل</span>
+        <div class="seg" role="radiogroup" aria-labelledby="lbl-speed">
+          <button class="seg-btn on" data-speed="fast" role="radio" aria-checked="true" title="أسرع استجابة وأقل استهلاك للبطارية">
+            <span class="t">سرعة قصوى</span>
+          </button>
+          <button class="seg-btn" data-speed="balanced" role="radio" aria-checked="false" title="نص مؤقت أثناء الكلام مع توفير المعالج">
+            <span class="t">متوازن</span>
+          </button>
+          <button class="seg-btn" data-speed="accurate" role="radio" aria-checked="false" title="متابعة لحظية كاملة للأجهزة القوية">
+            <span class="t">أعلى دقة</span>
           </button>
         </div>
       </div>

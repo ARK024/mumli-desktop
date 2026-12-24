@@ -14,6 +14,7 @@ SAMPLE_RATE = 16000
 AUDIO_EXTENSIONS = {
     ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac",
     ".3gp", ".amr", ".wma", ".aiff", ".ape", ".mka", ".webm",
+    ".mp4", ".mkv", ".mov", ".avi",
 }
 
 

@@ -242,11 +242,39 @@ class Engine:
         chunk_seconds: float = 5.0,
         progress: Callable[[float], None] | None = None,
     ) -> str:
-        """تفريغ مقطع صوتي كامل (float32 16kHz mono) إلى نص.
+        """تفريغ مقطع صوتي كامل (float32 16kHz mono) إلى نص."""
+        words = self._transcribe_words(
+            pcm, langs=langs, beam=beam, chunk_seconds=chunk_seconds, progress=progress
+        )
+        return join_words(w.get("text", "") for w in words)
+
+    def transcribe_segments(
+        self,
+        pcm: np.ndarray,
+        langs: str | None = None,
+        beam: int | None = None,
+        chunk_seconds: float = 5.0,
+        progress: Callable[[float], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """تفريغ مقطع كامل إلى مقاطع مؤقّتة (بداية/نهاية/نص) جاهزة للترجمة."""
+        words = self._transcribe_words(
+            pcm, langs=langs, beam=beam, chunk_seconds=chunk_seconds, progress=progress
+        )
+        return group_word_segments(words)
+
+    def _transcribe_words(
+        self,
+        pcm: np.ndarray,
+        langs: str | None = None,
+        beam: int | None = None,
+        chunk_seconds: float = 5.0,
+        progress: Callable[[float], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """تفريغ مقطع صوتي إلى قائمة كلمات مؤقّتة (text/start/end).
 
         `chunk_seconds` = دفعة الدفع للفحص بين كل دفعة والدفعة التالية —
         المحرّك لا يرمي قطعة قبل أن يكتمل حدودها، والدفع الصغير (5 ث)
-        يجعل النص والتقدّم يتدفّقان مبكرًا بدل جمود أول30 ث على جهاز بطيء.
+        يجعل النص والتقدّم يتدفّقان مبكرًا بدل جمود أول 30 ث على جهاز بطيء.
         """
         if beam is None:
             beam = default_beam()
@@ -257,29 +285,28 @@ class Engine:
             )
             if not f:
                 raise TinyASRError("فشل إنشاء جلسة تفريغ الملف.")
-            pieces: list[str] = []
+            words: list[dict[str, Any]] = []
             try:
                 step = max(1, int(SAMPLE_RATE * chunk_seconds))
                 for i in range(0, pcm.size, step):
                     self._lib.tinyasr_file_push(f, _ptr(pcm[i:i + step]), pcm[i:i + step].size)
-                    self._drain_file(f, pieces)
+                    self._drain_file(f, words)
                     if progress:
                         progress(min(1.0, (i + step) / max(1, pcm.size)))
                 self._lib.tinyasr_file_finish(f)
-                self._drain_file(f, pieces)
+                self._drain_file(f, words)
             finally:
                 self._lib.tinyasr_file_free(f)
             if progress:
                 progress(1.0)
-        return join_words(pieces)
+        return words
 
-    def _drain_file(self, f: ctypes.c_void_p, out: list[str]) -> None:
+    def _drain_file(self, f: ctypes.c_void_p, out: list[dict[str, Any]]) -> None:
         while True:
             ptr = self._lib.tinyasr_file_next(f)
             if not ptr:
                 return
-            for e in _events(ptr):
-                out.append(e.get("text", ""))
+            out.extend(_events(ptr))
 
     # --------------------------- البث المباشر -------------------------- #
     def create_session(
@@ -377,6 +404,71 @@ def join_words(words: Iterable[str]) -> str:
 def words_to_text(words: Iterable[dict[str, Any]]) -> str:
     """نص من قائمة كلمات JSON (كلمة/حدث) — تُستخدم للبث المباشر والملفات."""
     return join_words(w.get("text", "") if isinstance(w, dict) else str(w) for w in words)
+
+
+_SENT_END = set(".؟!?。？！")
+
+
+def group_word_segments(
+    words: Iterable[dict[str, Any]],
+    max_words: int = 12,
+    max_seconds: float = 6.0,
+    max_gap: float = 1.0,
+) -> list[dict[str, Any]]:
+    """تجميع الكلمات المؤقّتة في جُمل/سطور مناسبة لملفات الترجمة."""
+    segs: list[dict[str, Any]] = []
+    cur: list[dict[str, Any]] = []
+
+    def _flush() -> None:
+        if not cur:
+            return
+        text = join_words(w.get("text", "") for w in cur).strip()
+        if text:
+            start = max(0.0, float(cur[0].get("start", 0.0)))
+            end = max(start + 0.2, float(cur[-1].get("end", start)))
+            segs.append({"start": start, "end": end, "text": text})
+        cur.clear()
+
+    for w in words:
+        raw = str(w.get("text", ""))
+        if not raw:
+            continue
+        if raw.strip() == "":
+            if "\n" in raw:
+                _flush()
+            continue
+        if cur:
+            prev_end = float(cur[-1].get("end", 0.0))
+            st = float(w.get("start", prev_end))
+            dur = float(w.get("end", st)) - float(cur[0].get("start", st))
+            if st - prev_end > max_gap or len(cur) >= max_words or dur >= max_seconds:
+                _flush()
+        cur.append(w)
+        if raw.rstrip()[-1:] in _SENT_END:
+            _flush()
+    _flush()
+    return segs
+
+
+def _fmt_srt_time(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000.0)))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def segments_to_srt(segments: Iterable[dict[str, Any]]) -> str:
+    """تحويل مقاطع مؤقّتة إلى نص ملف ترجمة بصيغة SRT القياسية."""
+    blocks: list[str] = []
+    for i, seg in enumerate(segments, 1):
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+        start = _fmt_srt_time(float(seg.get("start", 0.0)))
+        end = _fmt_srt_time(max(float(seg.get("end", 0.0)), float(seg.get("start", 0.0)) + 0.2))
+        blocks.append(f"{i}\n{start} --> {end}\n{text}")
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
 def _as_float32_mono(pcm: np.ndarray) -> np.ndarray:

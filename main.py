@@ -248,30 +248,88 @@ def default_threads() -> int:
     return n if n <= 3 else max(2, n // 2)
 
 
-def default_low_cpu() -> int:
-    """وضع توفير المعالج لجلسات البث المباشر — يُتجاوز بـ `MUMLI_LOW_CPU`.
+_SPEED_TO_LOW_CPU = {
+    "fast": 2,      # سرعة قصوى: تمريرة واحدة عند الوقفة، أخف على البطارية والتأخير
+    "balanced": 1,  # متوازن: نص مؤقت أثناء الكلام + دقة كاملة
+    "accurate": 0,  # أعلى دقة: متابعة لحظية كاملة للأجهزة القوية
+}
 
-    يفعله المحرّك `low_cpu` في الجلسة: يضاعف الفترة بين إعادة الترميز
-    السياقية الكاملة (320ms ← 640ms صوت)، ويضيّق نافذة كشف نهاية الجملة
-    (30s ← 10s)، ويبقى الجشِع لكل تمرير — أي **عدم تغيير لدقة النص
-    النهائي** (قِيس: مخرجات متطابقة حرفًا بحرف مع وبلا الوضع).
 
-    الفرق المقيس على عيّنة 19s (خيوط=2، beam=1):
+def default_low_cpu(speed: str | None = None) -> int:
+    """وضع أداء الجلسة المباشرة — يُتجاوز بـ `MUMLI_LOW_CPU` (0 أو 1 أو 2).
 
-        low_cpu=0 → RTF 0.37–0.41 | أول التزام 4.45s
-        low_cpu=1 → RTF 0.21–0.23 | أول التزام 2.46s   (≈1.7x أسرع)
-
-    المطلوب على جهاز بطيء: RTF أقل من 1 وإلا تراكم التأخّر خلف الكلام
-    السريع (الذي يشعر به المستخدم كـ«2–4.5 ث»). يُعطَّل بـ `MUMLI_LOW_CPU=0`
-    لقياس المقارنة يدويًا.
+    - 2 = سرعة قصوى (الافتراضي): بدون المسار المكرر أثناء الكلام، تمريرة واحدة
+      عند الوقفة (0.32ث) أو كل 12ث، أخف استهلاك للبطارية وأقل تأخير.
+    - 1 = متوازن: مسار مباشر مع إعادات متباعدة لتقليل الحمل.
+    - 0 = أعلى دقة لحظية: للأجهزة القوية.
     """
     env = os.environ.get("MUMLI_LOW_CPU", "").strip()
     if env:
         try:
-            return 1 if int(env) else 0
+            return max(0, min(2, int(env)))
         except ValueError:
             pass
-    return 1
+    if speed in _SPEED_TO_LOW_CPU:
+        return _SPEED_TO_LOW_CPU[speed]
+    if _is_power_saver():
+        return 2
+    return 2
+
+
+def _is_power_saver() -> bool:
+    """هل وضع توفير الطاقة في ويندوز مفعّل الآن؟"""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _SPS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", wintypes.DWORD),
+                ("BatteryFullLifeTime", wintypes.DWORD),
+            ]
+
+        st = _SPS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+            return bool(st.SystemStatusFlag)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _set_power_throttling(disable: bool) -> bool:
+    """طلب من ويندوز عدم تبطيء العملية (EcoQoS) أثناء الإملاء فقط."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PT(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("ControlMask", wintypes.ULONG),
+                ("StateMask", wintypes.ULONG),
+            ]
+
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetProcessInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+        ]
+        k.SetProcessInformation.restype = ctypes.c_bool
+        pt = _PT(Version=1, ControlMask=1, StateMask=0 if disable else 1)
+        # ProcessPowerThrottling = 4
+        return bool(k.SetProcessInformation(
+            k.GetCurrentProcess(), 4, ctypes.byref(pt), ctypes.sizeof(pt)
+        ))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # -------------------------- أولويات المعالج (ويندوز) ------------------------- #
@@ -378,6 +436,17 @@ class LiveDictation:
         # الثقيل ثوانيَ على جهاز بطيء — النص يتأخّر عن الصوت دون داعٍ).
         self._new_lock = threading.Lock()
         self._prio_prev: int | None = None  # أولوية العملية قبل رفعها للإملاء
+        self._speed: str = "fast"
+
+    def set_speed(self, speed: str) -> None:
+        if speed in _SPEED_TO_LOW_CPU:
+            self._speed = speed
+
+    def _effective_low_cpu(self) -> int:
+        # إذا كان توفير الطاقة مفعّلًا في ويندوز، نتحوّل تلقائيًا للسرعة القصوى
+        if _is_power_saver():
+            return 2
+        return default_low_cpu(self._speed)
 
     # ------------------------------ التحكم ----------------------------- #
     def _prepare(self, lang: str) -> None:
@@ -392,7 +461,7 @@ class LiveDictation:
         from app.asr import resolve_langs
 
         self._session = engine.create_session(
-            langs=resolve_langs(self._lang), low_cpu=default_low_cpu()
+            langs=resolve_langs(self._lang), low_cpu=self._effective_low_cpu()
         )
         self._queue = queue.Queue(maxsize=300)  # 30 ث صوت: يتسع لذروة تحميل بلا هدر عيّنات
         self.active = True
@@ -430,6 +499,7 @@ class LiveDictation:
         # كل خيوطها (بما فيها خيوط محرّك Rust) تفوز في نزاع الأنوية.
         self._prio_prev = _get_process_priority()
         _set_process_priority(_ABOVE_NORMAL_CLASS)
+        _set_power_throttling(True)
         return self.state()
 
     def start_simulated(self, lang: str, pcm: np.ndarray) -> dict[str, Any]:
@@ -443,6 +513,7 @@ class LiveDictation:
         threading.Thread(target=self._feed_sim, args=(pcm,), daemon=True).start()
         self._prio_prev = _get_process_priority()
         _set_process_priority(_ABOVE_NORMAL_CLASS)
+        _set_power_throttling(True)
         return self.state()
 
     def _feed_sim(self, pcm: np.ndarray) -> None:
@@ -477,7 +548,7 @@ class LiveDictation:
 
                 engine = self.engines.get(lang)
                 new = engine.create_session(
-                    langs=resolve_langs(lang), low_cpu=default_low_cpu()
+                    langs=resolve_langs(lang), low_cpu=self._effective_low_cpu()
                 )
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] تعذّر تبديل لغة الجلسة: {ex}", flush=True)
@@ -551,6 +622,7 @@ class LiveDictation:
         if self._prio_prev is not None:
             _set_process_priority(self._prio_prev)  # نُرجع الأولوية كم كانت
             self._prio_prev = None
+        _set_power_throttling(False)  # إعادة توفير الطاقة بعد انتهاء الإملاء
         print(
             f"[diag] تشخيص: تأخر أقصى={max(self.max_lag, self.lag):.2f}s | "
             f"عيّنات مهجورة={self.dropped} (كل عيّنة 0.1s صوت) | "
@@ -598,8 +670,18 @@ class LiveDictation:
                     self._new.append(chunk)
             self.partial = []
         elif t == "replace":
-            # إعادة صياغة (tinypar) لما كُتب أصلًا — لا نُعيد إرساله وإلا تكرّر
-            self.committed = list(ev.get("words", []))
+            # إعادة صياغة (tinypar) لما كُتب أصلًا — لا نُعيد إرساله وإلا تكرّر.
+            # حارس: لا نسمح للاستبدال بمحو نص مُلتزم أطول بكثير.
+            new_words = list(ev.get("words", []))
+            old_len = len(words_to_text(self.committed))
+            new_len = len(words_to_text(new_words))
+            if old_len <= 20 or new_len >= old_len * 0.5:
+                self.committed = new_words
+            else:
+                print(
+                    f"[diag] تجاهل استبدال قصير ({new_len} < {old_len} حرف)",
+                    flush=True,
+                )
             self.partial = []
         elif t == "partial":
             self.partial = list(ev.get("open", [])) + list(ev.get("tail", []))
@@ -644,6 +726,8 @@ class LiveDictation:
     def clear(self) -> bool:
         """مسح النص الحالي (يبقى التسجيل شغّالًا إن كان)."""
         with self._lock:
+            if self.active and self.committed:
+                print("[vk] مسح النص أثناء الجلسة", flush=True)
             self.committed, self.partial = [], []
         return True
 
@@ -668,6 +752,10 @@ class Api:
         settings = _load_settings()
         lang = settings.get("lang")
         self.current_lang = lang if lang in LANG_MODELS else "ar"
+        speed = settings.get("speed")
+        self._speed = speed if speed in _SPEED_TO_LOW_CPU else "fast"
+        self.live.set_speed(self._speed)
+        self._last_segments: list[dict[str, Any]] = []
         self._fg: Any = None  # هدف الكتابة (التطبيق الذي كان مركّزًا عند النقر)
         self._vk_error: str | None = None
         # متتبِّع النافئة النشطة: هدف احتياطي إن استحوذت نوافئنا على التركيز
@@ -721,7 +809,17 @@ class Api:
             "models_dir": str(self.engines.models_dir),
             "lang": self.current_lang,
             "mode": self._mode,
+            "speed": self._speed,
         }
+
+    def set_speed(self, speed: str) -> bool:
+        if speed in _SPEED_TO_LOW_CPU:
+            self._speed = speed
+            self.live.set_speed(speed)
+            _save_settings({"speed": speed})
+            print(f"[vk] وضع السرعة ← {speed}", flush=True)
+            return True
+        return False
 
     def pick_file(self) -> str | None:
         import webview
@@ -734,7 +832,9 @@ class Api:
                 webview.OPEN_DIALOG,
                 allow_multiple=False,
                 file_types=(
-                    "ملفات صوتية (*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.3gp;*.opus;*.aac;*.wma;*.amr)",
+                    "ملفات صوت وفيديو "
+                    "(*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.3gp;*.opus;*.aac;*.wma;*.amr;"
+                    "*.mp4;*.mkv;*.mov;*.avi;*.webm)",
                     "الكل (*.*)",
                 ),
             )
@@ -776,9 +876,16 @@ class Api:
                     last["p"] = p
                     self._state["progress"] = round(p, 3)
 
-            text = engine.transcribe(pcm, langs=resolve_langs(lang), progress=on_progress)
+            from app.asr import join_words
+
+            segments = engine.transcribe_segments(
+                pcm, langs=resolve_langs(lang), progress=on_progress
+            )
+            self._last_segments = segments
+            text = join_words(seg.get("text", "") for seg in segments)
             self._state = {"phase": "done", "progress": 1.0, "text": text, "error": None,
-                           "file": path, "duration": round(duration, 1)}
+                           "file": path, "duration": round(duration, 1),
+                           "has_srt": bool(segments)}
         except JobCancelled:
             self._state = {"phase": "idle", "progress": 0.0, "text": "", "error": None}
         except Exception as ex:  # noqa: BLE001
@@ -885,7 +992,8 @@ class Api:
 
         print(
             f"[vk] بدء الإملاء المتواصل ✓ "
-            f"(beam={default_beam()} low_cpu={default_low_cpu()})",
+            f"(beam={default_beam()} low_cpu={self.live._effective_low_cpu()} "
+            f"speed={self._speed})",
             flush=True,
         )
         return st
@@ -1262,6 +1370,18 @@ class Api:
         typed = self._typed_text.strip()
         if not final and not typed:
             return
+        # إزالة أمر الإيقاف الصوتي من آخر النص المُلتزم حتى لا يفسد نسبة التطابق
+        for stop_word in ("إيقاف.", "ايقاف.", "stop.", "إيقاف", "ايقاف", "stop"):
+            if final.endswith(stop_word) and not typed.endswith(stop_word):
+                final = final[: -len(stop_word)].strip()
+                break
+        if len(typed) > 20 and len(final) < len(typed) * 0.5:
+            print(
+                f"[diag] replace: كُتب={len(typed)} حرف | محرَّر={len(final)} حرف "
+                "(مُختَصر بسبب مسح أثناء الجلسة)",
+                flush=True,
+            )
+            return
         ratio = difflib.SequenceMatcher(None, typed, final).ratio()
         print(
             f"[diag] replace: كُتب={len(typed)} حرف | المُحسَّن={len(final)} حرف | "
@@ -1410,6 +1530,35 @@ class Api:
             target = target.with_suffix(".txt")
         try:
             target.write_text(text, encoding="utf-8")
+            return str(target)
+        except Exception as ex:  # noqa: BLE001
+            return f"خطأ: {ex}"
+
+    def save_srt(self) -> str | None:
+        import webview
+
+        if not self._last_segments:
+            return "خطأ: لا توجد مقاطع مؤقّتة لحفظها."
+        win = self._win.get("window")
+        if win is None:
+            return None
+        try:
+            res = win.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename="مُملي-ترجمة.srt",
+                file_types=("ملف ترجمة (*.srt)",),
+            )
+        except Exception:
+            return None
+        if not res:
+            return None
+        target = Path(str(res[0]))
+        if target.suffix.lower() != ".srt":
+            target = target.with_suffix(".srt")
+        try:
+            from app.asr import segments_to_srt
+
+            target.write_text(segments_to_srt(self._last_segments), encoding="utf-8")
             return str(target)
         except Exception as ex:  # noqa: BLE001
             return f"خطأ: {ex}"

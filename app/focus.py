@@ -56,6 +56,8 @@ def _user32():
     u.GetWindowTextLengthW.restype = ctypes.c_int
     u.GetWindowTextW.argtypes = [HWND, ctypes.c_wchar_p, ctypes.c_int]
     u.GetWindowTextW.restype = ctypes.c_int
+    u.GetClassNameW.argtypes = [HWND, ctypes.c_wchar_p, ctypes.c_int]
+    u.GetClassNameW.restype = ctypes.c_int
     u.SetWindowLongW.argtypes = [HWND, ctypes.c_int, ctypes.c_long]
     u.SetWindowLongW.restype = ctypes.c_long
     u.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
@@ -123,6 +125,37 @@ def get_title(handle: Any) -> str:
         except Exception:  # noqa: BLE001
             return ""
     return ""
+
+
+_SHELL_CLASSES = {
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Progman",
+    "WorkerW",
+}
+
+
+def get_class(handle: Any) -> str:
+    """اسم فئة النافذة على ويندوز (لتمييز شريط المهام وسطح المكتب)."""
+    if not handle or not _is_win:
+        return ""
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(128)
+        n = _user32().GetClassNameW(handle, buf, 128)
+        return buf.value if n > 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_shell(handle: Any) -> bool:
+    """هل النافذة من نوافذ النظام (شريط المهام/سطح المكتب) فلا تصلح هدفًا للكتابة؟"""
+    if not handle or not _is_win:
+        return False
+    return get_class(handle) in _SHELL_CLASSES
 
 
 def is_own(handle: Any, own_prefixes: tuple[str, ...]) -> bool:
@@ -253,11 +286,19 @@ class ForegroundTracker(threading.Thread):
         while not self._stop.is_set():
             try:
                 fg = get_foreground()
-                if fg and not is_own(fg, self.own_prefixes):
+                if self._usable(fg):
                     self.last = fg
             except Exception:  # noqa: BLE001
                 pass
             self._stop.wait(self.interval)
+
+    def _usable(self, handle: Any) -> bool:
+        return (
+            bool(handle)
+            and self._alive(handle)
+            and not is_own(handle, self.own_prefixes)
+            and not is_shell(handle)
+        )
 
     def stop(self) -> None:
         self._stop.set()
@@ -276,9 +317,9 @@ class ForegroundTracker(threading.Thread):
 
     def target_for(self, captured: Any) -> Any:
         """النافئة المناسبة للكتابة: المُلتقطة إن كانت صالحة، وإلا آخر نافئة لنا."""
-        if captured and self._alive(captured) and not is_own(captured, self.own_prefixes):
+        if self._usable(captured):
             return captured
-        if self.last and self._alive(self.last) and not is_own(self.last, self.own_prefixes):
+        if self._usable(self.last):
             return self.last
         return None
 
