@@ -84,6 +84,13 @@ def test_spacing() -> None:
     assert sp.format_chunk("(") == "("
     assert sp.format_chunk("تجربة") == "تجربة"
     assert sp.format_chunk(")") == ")"
+    # انحدار من سجل ويندوز الحقيقي: مقاطع متتالية بلا مسافة كانت تلتصق
+    sp.reset()
+    assert sp.format_chunk("نفسيا") + sp.format_chunk("أحد يطلب.") == "نفسيا أحد يطلب."
+    sp.reset()
+    assert sp.format_chunk("التعليقات") + sp.format_chunk("أسفل الفيديو.") == (
+        "التعليقات أسفل الفيديو."
+    )
 
 
 def test_storage() -> None:
@@ -110,6 +117,9 @@ def test_commands_and_meta() -> None:
     assert commands.match("حدد", "command") is None
     assert commands.match_symbol("انسح آخر كلمة")[1] == ["@ctrl+backspace"]
     assert commands.match_symbol("امسح السطر")[1] == ["@home", "@shift+end", "@backspace"]
+    assert commands.match_symbol("امسح الكل")[1] == ["@ctrl+a", "@backspace"]
+    assert commands.match_symbol("تحددي الكل")[1] == ["@ctrl+a"]
+    assert commands.match_symbol("تحدد الكل")[1] == ["@ctrl+a"]
     assert commands.match_symbol("المبلغ يساوي مئة") is None
     assert commands.match_meta("arabic", "code")[1:3] == ("lang", "ar")
     assert commands.match_meta("إنجليزي", "dictate")[1:3] == ("lang", "en")
@@ -118,6 +128,9 @@ def test_commands_and_meta() -> None:
 
 def test_mouse_user_subtitles_hotkey() -> None:
     assert mouse.parse_grid_digit("تسعة") == 9
+    assert mouse.parse_grid_digit("ست") == 6
+    assert mouse.parse_grid_digit("تلات") == 3
+    assert mouse.parse_grid_digit("خمس") == 5
     r = mouse.subdivide_rect((0, 0, 900, 900), 5)
     assert mouse.rect_center(r) == (450, 450)
 
@@ -491,6 +504,37 @@ def test_quick_command_builder_and_backup() -> None:
         assert berr == "" and data == {"lang": "ar", "speed": "fast"}
 
 
+def test_asr_accuracy_helpers() -> None:
+    import os
+
+    old_beam = os.environ.pop("MUMLI_BEAM", None)
+    old_langs = os.environ.pop("MUMLI_LANGS", None)
+    try:
+        assert asr.effective_beam() == 1
+        assert asr.effective_beam(hotwords="مُملي") == 4
+        assert asr.effective_beam(prefer_quality=True) == 4
+        assert asr.effective_beam(beam=2, hotwords="مُملي") == 2
+        os.environ["MUMLI_BEAM"] = "1"
+        assert asr.effective_beam(hotwords="مُملي", prefer_quality=True) == 1
+        os.environ.pop("MUMLI_BEAM", None)
+
+        assert asr.resolve_langs("ar") == "ar"
+        assert asr.resolve_langs("ar", dialect="ar-EG") == "ar-EG"
+        assert asr.resolve_langs("ar", dialect="ar,ar-EG") == "ar,ar-EG"
+        assert asr.resolve_langs("en", dialect="ar-EG") == "en"
+        os.environ["MUMLI_LANGS"] = "auto"
+        assert asr.resolve_langs("ar", dialect="ar-EG") is None
+    finally:
+        if old_beam is not None:
+            os.environ["MUMLI_BEAM"] = old_beam
+        else:
+            os.environ.pop("MUMLI_BEAM", None)
+        if old_langs is not None:
+            os.environ["MUMLI_LANGS"] = old_langs
+        else:
+            os.environ.pop("MUMLI_LANGS", None)
+
+
 def main() -> None:
     tests = [
         test_grammar,
@@ -504,6 +548,7 @@ def main() -> None:
         test_router,
         test_dispatchers_and_notes,
         test_quick_command_builder_and_backup,
+        test_asr_accuracy_helpers,
     ]
     for fn in tests:
         fn()

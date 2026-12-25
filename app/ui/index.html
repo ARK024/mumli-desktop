@@ -164,6 +164,18 @@
       </div>
 
       <div class="set-row">
+        <label class="set-label" for="dialect">اللهجة العربية (لرفع الدقة)</label>
+        <select id="dialect" title="اختيار لهجتك يحسّن الدقة فورًا بدون أي تحميل إضافي">
+          <option value="ar">فصحى (قياسية)</option>
+          <option value="ar-EG">مصري (يفهم الفصحى أيضًا — الأسرع)</option>
+          <option value="ar,ar-EG">فصحى + مصري (تلقائي)</option>
+          <option value="ar-Levantine">شامي</option>
+          <option value="ar-Gulf">خليجي</option>
+          <option value="ar-IQ">عراقي</option>
+        </select>
+      </div>
+
+      <div class="set-row">
         <span class="set-label" id="lbl-mode">وضع الإملاء (أيقونة الـ tray)</span>
         <div class="seg" role="radiogroup" aria-labelledby="lbl-mode">
           <button class="seg-btn on" data-mode="dictate" role="radio" aria-checked="true" title="يكتب كلامك نصًا في التطبيق">
@@ -220,7 +232,7 @@
       </div>
 
       <div class="set-row set-col">
-        <label class="set-label" for="hotwords">قاموس كلماتك الخاصة (أسماء ومصطلحات)</label>
+        <label class="set-label" for="hotwords">قاموس كلماتك الخاصة (أسماء ومصطلحات — يشتغل الآن فعليًا)</label>
         <textarea id="hotwords" class="hotwords-box" spellcheck="false" placeholder="اكتب كل اسم أو مصطلح في سطر (أو افصل بينها بفاصلة)…"></textarea>
         <div class="actions">
           <button id="save-hotwords" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ الكلمات</span></button>

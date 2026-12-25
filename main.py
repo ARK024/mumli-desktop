@@ -41,6 +41,14 @@ LANG_MODELS = {  # اللغة → ملف النموذج
     "en": "en-ru-uk.tzf",
 }
 LANG_LABELS = {"ar": "العربية", "en": "English"}
+AR_DIALECTS = {  # لهجات مدمجة داخل نموذج ar.tzf نفسه — بلا تحميل إضافي
+    "ar": "فصحى (قياسية)",
+    "ar-EG": "مصري (يفهم الفصحى أيضًا — الأسرع)",
+    "ar,ar-EG": "فصحى + مصري (تلقائي)",
+    "ar-Levantine": "شامي",
+    "ar-Gulf": "خليجي",
+    "ar-IQ": "عراقي",
+}
 
 
 def base_dir() -> Path:
@@ -316,10 +324,16 @@ class LiveDictation:
         # (كان `drain_new_text` يأخذ قفل العامل نفسه الذي يحمله `push`
         # الثقيل ثوانيَ على جهاز بطيء — النص يتأخّر عن الصوت دون داعٍ).
         self._new_lock = threading.Lock()
+        self.text_ready = threading.Event()  # إيقاظ فوري لخيط الكتابة بلا انتظار 100ms
         self._prio_prev: int | None = None  # أولوية العملية قبل رفعها للإملاء
         self._speed: str = "fast"
         self._hotwords: str = ""
+        self._dialect: str = "ar"
         self._mic: str = ""
+
+    def set_dialect(self, dialect: str) -> None:
+        if dialect in AR_DIALECTS:
+            self._dialect = dialect
 
     def set_speed(self, speed: str) -> None:
         if speed in _SPEED_TO_LOW_CPU:
@@ -363,7 +377,10 @@ class LiveDictation:
         from app.asr import resolve_langs
 
         self._session = engine.create_session(
-            langs=resolve_langs(self._lang), low_cpu=self._effective_low_cpu()
+            langs=resolve_langs(self._lang, self._dialect),
+            low_cpu=self._effective_low_cpu(),
+            hotwords=self._hotwords or None,
+            prefer_quality=True,
         )
         if self._hotwords:
             self._session.set_context(self._hotwords)
@@ -447,8 +464,8 @@ class LiveDictation:
         except queue.Full:
             pass
 
-    def switch_lang(self, lang: str) -> bool:
-        """تبديل لغة الجلسة أثناء الكلام — النموذج يُحمَّل خارج قفل العامل.
+    def switch_lang(self, lang: str, force: bool = False) -> bool:
+        """تبديل لغة/لهجة الجلسة أثناء الكلام — النموذج يُحمَّل خارج قفل العامل.
 
         كان التحميل داخل القفل فيسكت خيط المعالجة عن الصوت طوال تحميل
         النموذج (1.6–6.8 ث على جهاز بطيء) → يتراكم الطابور → قِيس تأخّر
@@ -456,7 +473,7 @@ class LiveDictation:
         (العامل يواصل دفع الصوت إلى الجلسة القديمة)، ثم استبدال فوري.
         """
         with self._switch_lock:  # يمنع تبديلين متزامنين (زر واجهة + أمر صوتي)
-            if not self.active or lang == self._lang:
+            if not self.active or (not force and lang == self._lang):
                 return False
             try:
                 # بطيء (تحميل النموذج + تسخينه) — خارج قفل العامل عمدًا:
@@ -464,7 +481,10 @@ class LiveDictation:
 
                 engine = self.engines.get(lang)
                 new = engine.create_session(
-                    langs=resolve_langs(lang), low_cpu=self._effective_low_cpu()
+                    langs=resolve_langs(lang, self._dialect),
+                    low_cpu=self._effective_low_cpu(),
+                    hotwords=self._hotwords or None,
+                    prefer_quality=True,
                 )
                 if self._hotwords:
                     new.set_context(self._hotwords)
@@ -473,7 +493,7 @@ class LiveDictation:
                 return False
             with self._lock:
                 # إعادة الفحص: لعلّ الإملاء أُوقف أو اللغة تبدّلت أثناء التحميل
-                if not self.active or lang == self._lang:
+                if not self.active or (not force and lang == self._lang):
                     old, stale = None, new
                 else:
                     old, self._session = self._session, new
@@ -523,6 +543,7 @@ class LiveDictation:
             except Exception:
                 pass
         self._queue.put(None)  # إشارة نهاية
+        self.text_ready.set()
         worker, self._worker = self._worker, None
         if worker:
             worker.join(timeout=10)
@@ -589,6 +610,7 @@ class LiveDictation:
             if chunk:
                 with self._new_lock:
                     self._new.append(chunk)
+                self.text_ready.set()
             self.partial = []
         elif t == "replace":
             # إعادة صياغة (tinypar) لما كُتب أصلًا — لا نُعيد إرساله وإلا تكرّر.
@@ -607,18 +629,23 @@ class LiveDictation:
         elif t == "partial":
             self.partial = list(ev.get("open", [])) + list(ev.get("tail", []))
 
+    def drain_new_chunks(self) -> list[str]:
+        """يُرجع كل مقطع مُلتزم منفصلًا حتى يحافظ `SmartSpacer` على المسافات."""
+        with self._new_lock:
+            if not self._new:
+                return []
+            chunks = list(self._new)
+            self._new = []
+            return chunks
+
     def drain_new_text(self) -> str:
         """يأخذ النص المُلتزم الذي لم يُكتب بعد ويُفرغ الطابور.
 
         بقفله الخاص لا ينتظر خيط الكتابة حتى ينتهي `push` من فك ترميز دفعة
         (كان القفل المشترك يُبطئ الكتابة كلما كان المحرّك مشغولًا).
         """
-        with self._new_lock:
-            if not self._new:
-                return ""
-            text = "".join(self._new)
-            self._new = []
-            return text
+        chunks = self.drain_new_chunks()
+        return " ".join(c.strip() for c in chunks if c.strip()) if chunks else ""
 
     # ------------------------------ الحالة ----------------------------- #
     def state(self) -> dict[str, Any]:
@@ -673,6 +700,9 @@ class Api:
         settings = _load_settings()
         lang = settings.get("lang")
         self.current_lang = lang if lang in LANG_MODELS else "ar"
+        dialect = settings.get("dialect")
+        self._dialect = dialect if dialect in AR_DIALECTS else "ar"
+        self.live.set_dialect(self._dialect)
         speed = settings.get("speed")
         self._speed = speed if speed in _SPEED_TO_LOW_CPU else "fast"
         self.live.set_speed(self._speed)
@@ -750,14 +780,28 @@ class Api:
             return True
         return False
 
+    def set_dialect(self, dialect: str) -> bool:
+        if dialect not in AR_DIALECTS:
+            return False
+        if dialect != self._dialect:
+            self._dialect = dialect
+            self.live.set_dialect(dialect)
+            _save_settings({"dialect": dialect})
+            print(f"[lang] اللهجة العربية ← {AR_DIALECTS[dialect]} ({dialect})", flush=True)
+            if self.live.active and self.current_lang == "ar" and self._mode != "code":
+                self.live.switch_lang("ar", force=True)
+        return True
+
     # ------------------------------ الملفات ---------------------------- #
     def info(self) -> dict[str, Any]:
         from app.hotkey import hotkey_label
 
         return {
             "languages": [{"code": k, "label": v} for k, v in LANG_LABELS.items()],
+            "dialects": [{"code": k, "label": v} for k, v in AR_DIALECTS.items()],
             "models_dir": str(self.engines.models_dir),
             "lang": self.current_lang,
+            "dialect": self._dialect,
             "mode": self._mode,
             "speed": self._speed,
             "hotkey": self._hotkey,
@@ -869,6 +913,9 @@ class Api:
         s = _load_settings()
         if s.get("lang") in LANG_MODELS:
             self.current_lang = s["lang"]
+        if s.get("dialect") in AR_DIALECTS:
+            self._dialect = s["dialect"]
+            self.live.set_dialect(self._dialect)
         if s.get("speed") in _SPEED_TO_LOW_CPU:
             self._speed = s["speed"]
             self.live.set_speed(self._speed)
@@ -1098,7 +1145,7 @@ class Api:
             from app.asr import join_words
 
             segments = engine.transcribe_segments(
-                pcm, langs=resolve_langs(lang), progress=on_progress,
+                pcm, langs=resolve_langs(lang, self._dialect), progress=on_progress,
                 hotwords=self._hotwords or None,
             )
             self._last_segments = segments
@@ -1228,6 +1275,7 @@ class Api:
         stop = self._writer_stop
         if stop is not None:
             stop.set()
+        self.live.text_ready.set()
         th = self._writer_thread
         if th is not None and th.is_alive():
             th.join(timeout=1.5)
@@ -1243,15 +1291,18 @@ class Api:
             return
         system_actions.set_thread_priority(system_actions.THREAD_ABOVE_NORMAL)
         while not stop.is_set():
+            self.live.text_ready.clear()
             try:
                 self._check_lag()
                 self._flush_deferred(focus, insert)
-                text = self.live.drain_new_text()
-                if text:
-                    self._write(text, focus, insert)
+                for chunk in self.live.drain_new_chunks():
+                    if stop.is_set():
+                        break
+                    self._write(chunk, focus, insert)
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] خطأ في خيط الكتابة: {ex}", flush=True)
-            stop.wait(0.1)
+            if not stop.is_set():
+                self.live.text_ready.wait(timeout=0.1)
 
     def _flush_deferred(self, focus: Any, insert: Any) -> None:
         """إعادة محاولة النصوص المؤجَّلة — تُلغى بعد 3 ث إن لم يصل هدفها.
@@ -1462,20 +1513,26 @@ class Api:
                 self._tray_notify("🌐 اللغة", LANG_LABELS.get(value, value))
         elif kind == "stop" and self.live.active:
             self._cancel_pending_command()
-            self.vk_paste()
+            self.vk_paste(discard_trailing=True)
 
-    def vk_paste(self) -> dict[str, Any]:
-        """إيقاف الإملاء — يُصرَف آخر ما تبقّى ثم يُطفأ خيط الكتابة."""
+    def vk_paste(self, discard_trailing: bool = False) -> dict[str, Any]:
+        """إيقاف الإملاء — يُصرَف آخر ما تبقّى (إلا عند الإيقاف الصوتي)."""
         from app import focus, insert
 
         self._cancel_pending_command()
+        if discard_trailing:
+            # إيقاف بأمر «إيقاف»: لا نكتب أي ذيل متأخّر أو صوت زائد بعد الأمر
+            self._discard_writes = True
         st = self.live.stop()
         self._stop_writer()  # يُنهي ما في يده أولًا حتى لا يسبقه تصفير الهدف
-        # نص أُلتزم أثناء الإيقاف نفسه — لا يُهمل
-        text = self.live.drain_new_text()
-        if text:
-            self._write(text, focus, insert)
-        self._flush_deferred(focus, insert)  # فرصة أخيرة للمؤجَّل قبل تصفير الهدف
+        if discard_trailing:
+            self.live.drain_new_chunks()
+            self._deferred = []
+        else:
+            # نص أُلتزم أثناء الإيقاف نفسه — لا يُهمل عند الإيقاف بالزر
+            for chunk in self.live.drain_new_chunks():
+                self._write(chunk, focus, insert)
+            self._flush_deferred(focus, insert)  # فرصة أخيرة للمؤجَّل قبل تصفير الهدف
         fg, self._fg = self._fg, None
         if self._beep:
             from app import system_actions
@@ -1890,15 +1947,19 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
         # وسط الجلسة كان يحرق النواتين مع خيط الصوت → تأخّر2.06 ث).
         def _preload() -> None:
             try:
-                langs = [api.current_lang] + [
-                    l for l in LANG_MODELS if l != api.current_lang
-                ]
-                for i, l in enumerate(langs):
-                    # لا ننافس خيط الإملاء الحي على معالج بنواتين — ننتظر هدوء الجلسة
-                    if i > 0:
+                api.engines.get(api.current_lang)
+                # على الأجهزة الضعيفة (≤ 2 نواة): لا نحمّل اللغة الثانية تلقائيًا
+                # حتى لا نسحب النواتين وقت الإملاء ونرفع استهلاك الذاكرة؛ تُحمَّل عند الحاجة.
+                preload_all = os.environ.get("MUMLI_PRELOAD_ALL") == "1"
+                if (os.cpu_count() or 1) >= 4 or preload_all:
+                    for l in LANG_MODELS:
+                        if l == api.current_lang:
+                            continue
                         while api.live.active:
                             time.sleep(0.5)
-                    api.engines.get(l)
+                        api.engines.get(l)
+                else:
+                    print("[boot] جهاز بنواتين — تحميل اللغة الثانية عند الطلب فقط", flush=True)
             except Exception as ex:  # noqa: BLE001
                 print(f"[boot] التحميل المسبق فشل: {ex}", flush=True)
 

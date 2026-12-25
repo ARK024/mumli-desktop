@@ -39,6 +39,7 @@ if (!window.pywebview) {
       test_beep: async () => true,
       open_app_folder: async () => true,
       set_speed: async () => true,
+      set_dialect: async () => true,
       set_hotkey: async (k) => ({ ok: true, hotkey: k, label: k }),
       set_beep: async (v) => v,
       set_hotwords: async () => true,
@@ -145,6 +146,12 @@ function currentLang() {
 $("lang").onchange = () => {
   try { api().set_lang(currentLang()); } catch {}
 };
+
+if ($("dialect")) {
+  $("dialect").onchange = () => {
+    try { api().set_dialect($("dialect").value); } catch {}
+  };
+}
 
 /* ============================ تفريغ ملف ============================ */
 let pollTimer = null;
@@ -407,6 +414,7 @@ whenReady(async () => {
     }
     /* اللغة والسرعة والإضافات المحفوظة من التشغيل السابق */
     if (info.lang) $("lang").value = info.lang;
+    if (info.dialect && $("dialect")) $("dialect").value = info.dialect;
     if (info.speed) renderSettingsSpeed(info.speed);
     if (info.hotkey) {
       $("hotkey").value = info.hotkey;
@@ -690,6 +698,7 @@ $("restore-btn").onclick = async () => {
     if (res && res.ok && res.info) {
       const info = res.info;
       if (info.lang) $("lang").value = info.lang;
+      if (info.dialect && $("dialect")) $("dialect").value = info.dialect;
       if (info.speed) renderSettingsSpeed(info.speed);
       if (info.mode) renderSettingsMode(info.mode);
       if (info.hotkey) {

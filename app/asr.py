@@ -55,7 +55,27 @@ def default_beam() -> int:
     return 1
 
 
-def resolve_langs(lang: str) -> str | None:
+def effective_beam(
+    beam: int | None = None,
+    hotwords: str | None = None,
+    prefer_quality: bool = False,
+) -> int:
+    """اختيار عرض الحزمة الذكي: `beam=4` عند الحاجة للدقة أو وجود قاموس كلمات.
+
+    في `tinyasr` يُهمَل قاموس الكلمات الخاصة (`ContextGraph`) تمامًا مع `beam=1`،
+    بينما `beam=4` يفعّل القاموس ويُقلّل أخطاء الكلمات المتشابهة بتكلفة ضئيلة جدًا
+    على وضع التفريغ النهائي والملفات. أي قيمة صريحة في `MUMLI_BEAM` تُحترم دائمًا.
+    """
+    if beam is not None:
+        return int(beam)
+    if os.environ.get("MUMLI_BEAM", "").strip():
+        return default_beam()
+    if prefer_quality or _normalize_hotwords(hotwords):
+        return 4
+    return default_beam()
+
+
+def resolve_langs(lang: str, dialect: str | None = None) -> str | None:
     """اللغات التي يفحصها المحرّك — تُحدَّد بدل `None` (كل لغات النموذج).
 
     من توثيق tinyasr: مع `NULL` يمرّر المحرّك **كل لغات النموذج**، ومع عدة
@@ -64,15 +84,17 @@ def resolve_langs(lang: str) -> str | None:
 
         langs=None → 2.21 ث     langs='ar' → 0.35 ث     (6.3x، النص مطابق)
 
-    الافتراضي إذن لغة الطلب وحدها. لاستعادة الكشف التلقائي بين اللهجات
-    (أبطأ بـ6–12 مرة): `MUMLI_LANGS=auto`، أو قائمة صريحة مثل
-    `MUMLI_LANGS=ar,ar-EG`.
+    عند اختيار لهجة عربية واحدة (مثل `ar-EG` للمصري) تبقى السرعة نفسها تمامًا
+    مع دقة أعلى للكلام العامي. لاستعادة الكشف التلقائي بين كل اللهجات (أبطأ
+    بـ6–12 مرة): `MUMLI_LANGS=auto`.
     """
     env = os.environ.get("MUMLI_LANGS", "").strip()
     if env:
         if env.lower() in ("auto", "all", "*"):
             return None          # كل لغات النموذج — أدقّ للهجات، أبطأ كثيرًا
         return env
+    if lang == "ar" and dialect and dialect.startswith("ar"):
+        return dialect
     return lang
 
 
@@ -291,8 +313,7 @@ class Engine:
         المحرّك لا يرمي قطعة قبل أن يكتمل حدودها، والدفع الصغير (5 ث)
         يجعل النص والتقدّم يتدفّقان مبكرًا بدل جمود أول 30 ث على جهاز بطيء.
         """
-        if beam is None:
-            beam = default_beam()
+        beam = effective_beam(beam, hotwords=hotwords, prefer_quality=True)
         pcm = _as_float32_mono(pcm)
         with self._lock:
             f = self._lib.tinyasr_file_new(
@@ -330,9 +351,9 @@ class Engine:
     def create_session(
         self, langs: str | None = None, start_lang: str | None = None,
         beam: int | None = None, low_cpu: int = 0,
+        hotwords: str | None = None, prefer_quality: bool = False,
     ) -> Session:
-        if beam is None:
-            beam = default_beam()
+        beam = effective_beam(beam, hotwords=hotwords, prefer_quality=prefer_quality)
         with self._lock:
             h = self._lib.tinyasr_session_new(
                 ctypes.c_void_p(self._h), _c(langs), _c(start_lang),
