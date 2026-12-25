@@ -118,6 +118,10 @@ class Session:
         """تغذية صوت (float32 16kHz mono) → قائمة أحداث JSON."""
         return self._engine._session_push(self._h, pcm)
 
+    def set_context(self, text: str, score: float = 0.0) -> None:
+        """توجيه المحرّك نحو كلمات خاصة (أسماء ومصطلحات) داخل الجلسة."""
+        self._engine._session_set_context(self._h, text, score)
+
     def finish(self) -> list[dict[str, Any]]:
         """إنهاء الجلسة وجلب الأحداث المتبقية (يُستدعى مرة واحدة فقط)."""
         return self._engine._session_finish(self._h)
@@ -204,10 +208,16 @@ class Engine:
         lib.tinyasr_session_push.restype = ctypes.c_void_p
         lib.tinyasr_session_finish.argtypes = [ctypes.c_void_p]
         lib.tinyasr_session_finish.restype = ctypes.c_void_p
+        lib.tinyasr_session_set_context.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_float
+        ]
         lib.tinyasr_session_free.argtypes = [ctypes.c_void_p]
 
         lib.tinyasr_file_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
         lib.tinyasr_file_new.restype = ctypes.c_void_p
+        lib.tinyasr_file_set_context.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_float
+        ]
         lib.tinyasr_file_push.argtypes = list(_buf)
         lib.tinyasr_file_finish.argtypes = [ctypes.c_void_p]
         lib.tinyasr_file_next.argtypes = [ctypes.c_void_p]
@@ -241,10 +251,12 @@ class Engine:
         beam: int | None = None,
         chunk_seconds: float = 5.0,
         progress: Callable[[float], None] | None = None,
+        hotwords: str | None = None,
     ) -> str:
         """تفريغ مقطع صوتي كامل (float32 16kHz mono) إلى نص."""
         words = self._transcribe_words(
-            pcm, langs=langs, beam=beam, chunk_seconds=chunk_seconds, progress=progress
+            pcm, langs=langs, beam=beam, chunk_seconds=chunk_seconds,
+            progress=progress, hotwords=hotwords,
         )
         return join_words(w.get("text", "") for w in words)
 
@@ -255,10 +267,12 @@ class Engine:
         beam: int | None = None,
         chunk_seconds: float = 5.0,
         progress: Callable[[float], None] | None = None,
+        hotwords: str | None = None,
     ) -> list[dict[str, Any]]:
         """تفريغ مقطع كامل إلى مقاطع مؤقّتة (بداية/نهاية/نص) جاهزة للترجمة."""
         words = self._transcribe_words(
-            pcm, langs=langs, beam=beam, chunk_seconds=chunk_seconds, progress=progress
+            pcm, langs=langs, beam=beam, chunk_seconds=chunk_seconds,
+            progress=progress, hotwords=hotwords,
         )
         return group_word_segments(words)
 
@@ -269,6 +283,7 @@ class Engine:
         beam: int | None = None,
         chunk_seconds: float = 5.0,
         progress: Callable[[float], None] | None = None,
+        hotwords: str | None = None,
     ) -> list[dict[str, Any]]:
         """تفريغ مقطع صوتي إلى قائمة كلمات مؤقّتة (text/start/end).
 
@@ -287,6 +302,9 @@ class Engine:
                 raise TinyASRError("فشل إنشاء جلسة تفريغ الملف.")
             words: list[dict[str, Any]] = []
             try:
+                hw = _normalize_hotwords(hotwords)
+                if hw:
+                    self._lib.tinyasr_file_set_context(f, _c(hw), None, None, 0.0)
                 step = max(1, int(SAMPLE_RATE * chunk_seconds))
                 for i in range(0, pcm.size, step):
                     self._lib.tinyasr_file_push(f, _ptr(pcm[i:i + step]), pcm[i:i + step].size)
@@ -335,6 +353,14 @@ class Engine:
             ptr = self._lib.tinyasr_session_finish(h)
             return _events(ptr)
 
+    def _session_set_context(self, h: ctypes.c_void_p, text: str, score: float = 0.0) -> None:
+        hw = _normalize_hotwords(text)
+        with self._lock:
+            if h:
+                self._lib.tinyasr_session_set_context(
+                    h, _c(hw), None, None, float(score)
+                )
+
     def _session_free(self, h: ctypes.c_void_p) -> None:
         with self._lock:
             if h:
@@ -357,6 +383,15 @@ class Engine:
 # ----------------------------- أدوات مساعدة ----------------------------- #
 def _c(s: str | None) -> bytes | None:
     return s.encode("utf-8") if s else None
+
+
+def _normalize_hotwords(text: str | None) -> str | None:
+    """تنظيف قاموس الكلمات الخاصة (أسطر أو فواصل) قبل تمريره للمحرّك."""
+    if not text:
+        return None
+    parts = [p.strip() for p in text.replace("،", "\n").replace(",", "\n").splitlines()]
+    clean = [p for p in parts if p]
+    return "\n".join(clean) if clean else None
 
 
 def _ptr(pcm: np.ndarray) -> ctypes.POINTER(ctypes.c_float):

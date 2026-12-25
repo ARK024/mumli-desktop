@@ -437,10 +437,14 @@ class LiveDictation:
         self._new_lock = threading.Lock()
         self._prio_prev: int | None = None  # أولوية العملية قبل رفعها للإملاء
         self._speed: str = "fast"
+        self._hotwords: str = ""
 
     def set_speed(self, speed: str) -> None:
         if speed in _SPEED_TO_LOW_CPU:
             self._speed = speed
+
+    def set_hotwords(self, text: str) -> None:
+        self._hotwords = (text or "").strip()
 
     def _effective_low_cpu(self) -> int:
         # إذا كان توفير الطاقة مفعّلًا في ويندوز، نتحوّل تلقائيًا للسرعة القصوى
@@ -463,6 +467,8 @@ class LiveDictation:
         self._session = engine.create_session(
             langs=resolve_langs(self._lang), low_cpu=self._effective_low_cpu()
         )
+        if self._hotwords:
+            self._session.set_context(self._hotwords)
         self._queue = queue.Queue(maxsize=300)  # 30 ث صوت: يتسع لذروة تحميل بلا هدر عيّنات
         self.active = True
         self.started_at = time.time()
@@ -550,6 +556,8 @@ class LiveDictation:
                 new = engine.create_session(
                     langs=resolve_langs(lang), low_cpu=self._effective_low_cpu()
                 )
+                if self._hotwords:
+                    new.set_context(self._hotwords)
             except Exception as ex:  # noqa: BLE001
                 print(f"[vk] تعذّر تبديل لغة الجلسة: {ex}", flush=True)
                 return False
@@ -739,6 +747,23 @@ class JobCancelled(Exception):
     """أُلغيت عملية التفريغ من المستخدم."""
 
 
+def _play_chime(start: bool) -> None:
+    """نغمة قصيرة خفيفة عند بدء/إيقاف الإملاء (ويندوز فقط، بلا تعطيل الخيط)."""
+    if not sys.platform.startswith("win"):
+        return
+
+    def _beep() -> None:
+        try:
+            import winsound
+
+            freq, dur = (880, 65) if start else (520, 75)
+            winsound.Beep(freq, dur)
+        except Exception:  # noqa: BLE001 — جهاز بلا سماعة/صوت
+            pass
+
+    threading.Thread(target=_beep, daemon=True, name="mumli-chime").start()
+
+
 class Api:
     """تُستدعى من الواجهة (خيط pywebview) — كل العمل الثقيل في خيوط منفصلة."""
 
@@ -755,6 +780,12 @@ class Api:
         speed = settings.get("speed")
         self._speed = speed if speed in _SPEED_TO_LOW_CPU else "fast"
         self.live.set_speed(self._speed)
+        from app.hotkey import normalize_hotkey
+
+        self._hotkey = normalize_hotkey(settings.get("hotkey"))
+        self._beep = bool(settings.get("beep", True))
+        self._hotwords = str(settings.get("hotwords") or "").strip()
+        self.live.set_hotwords(self._hotwords)
         self._last_segments: list[dict[str, Any]] = []
         self._fg: Any = None  # هدف الكتابة (التطبيق الذي كان مركّزًا عند النقر)
         self._vk_error: str | None = None
@@ -804,12 +835,18 @@ class Api:
 
     # ------------------------------ الملفات ---------------------------- #
     def info(self) -> dict[str, Any]:
+        from app.hotkey import hotkey_label
+
         return {
             "languages": [{"code": k, "label": v} for k, v in LANG_LABELS.items()],
             "models_dir": str(self.engines.models_dir),
             "lang": self.current_lang,
             "mode": self._mode,
             "speed": self._speed,
+            "hotkey": self._hotkey,
+            "hotkey_label": hotkey_label(self._hotkey),
+            "beep": self._beep,
+            "hotwords": self._hotwords,
         }
 
     def set_speed(self, speed: str) -> bool:
@@ -820,6 +857,34 @@ class Api:
             print(f"[vk] وضع السرعة ← {speed}", flush=True)
             return True
         return False
+
+    def set_hotkey(self, hotkey: str) -> dict[str, Any]:
+        from app.hotkey import hotkey_label, normalize_hotkey
+
+        hk = normalize_hotkey(hotkey)
+        self._hotkey = hk
+        _save_settings({"hotkey": hk})
+        listener = self._win.get("hotkey")
+        ok = True
+        if listener is not None:
+            ok = bool(listener.set_hotkey(hk))
+        print(f"[hotkey] اختيار: {hotkey_label(hk)} ({'✓' if ok else '✗'})", flush=True)
+        return {"ok": ok, "hotkey": hk, "label": hotkey_label(hk)}
+
+    def set_beep(self, enabled: bool) -> bool:
+        self._beep = bool(enabled)
+        _save_settings({"beep": self._beep})
+        return self._beep
+
+    def set_hotwords(self, text: str) -> bool:
+        clean = (text or "").strip()
+        self._hotwords = clean
+        self.live.set_hotwords(clean)
+        _save_settings({"hotwords": clean})
+        parts = clean.replace("،", "\n").replace(",", "\n").splitlines()
+        count = sum(1 for p in parts if p.strip())
+        print(f"[ctx] كلمات خاصة محفوظة: {count}", flush=True)
+        return True
 
     def pick_file(self) -> str | None:
         import webview
@@ -879,7 +944,8 @@ class Api:
             from app.asr import join_words
 
             segments = engine.transcribe_segments(
-                pcm, langs=resolve_langs(lang), progress=on_progress
+                pcm, langs=resolve_langs(lang), progress=on_progress,
+                hotwords=self._hotwords or None,
             )
             self._last_segments = segments
             text = join_words(seg.get("text", "") for seg in segments)
@@ -967,6 +1033,8 @@ class Api:
             return st
 
         # التغذية الراجعة عبر أيقونة الـ tray — بلا نافئة WebView2 ثانية
+        if self._beep:
+            _play_chime(True)
         self._tray_recording(True)
         self._tray_notify(
             "بدأ الإملاء",
@@ -1337,6 +1405,8 @@ class Api:
             self._write(text, focus, insert)
         self._flush_deferred(focus, insert)  # فرصة أخيرة للمؤجَّل قبل تصفير الهدف
         fg, self._fg = self._fg, None
+        if self._beep:
+            _play_chime(False)
         self._tray_recording(False)
         self._tray_notify("انتهى الإملاء", f"كُتب {self._typed} حرف")
         print(
@@ -1568,6 +1638,12 @@ class Api:
         self._cancel_pending_command()
         self._discard_writes = True
         self._stop_writer()
+        hk = self._win.get("hotkey")
+        if hk is not None:
+            try:
+                hk.stop()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self._tracker.stop()
         except Exception:  # noqa: BLE001
@@ -1599,6 +1675,12 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
             autotest_live: str | None = None, autotest_vk: str | None = None,
             autotest_focus: str | None = None) -> int:
     _boot("دخول run_gui")
+    print(
+        f"[sys] المعالج: {os.cpu_count()} منطقي | خيوط المحرّك: {default_threads()} | "
+        f"توفير الطاقة: {'نعم' if _is_power_saver() else 'لا'} | "
+        f"SIMD: {_simd_info()}",
+        flush=True,
+    )
     ui = resource_dir() / "app" / "ui" / "index.html"
     if not ui.is_file():
         print(f"لم يتم العثور على الواجهة: {ui}", file=sys.stderr)
@@ -1608,6 +1690,14 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
     holder: dict[str, Any] = {}
     api = Api(holder, engines)
     _boot("Api جاهز (webview والمحرّك لم يُحمَّلا بعد)")
+
+    # اختصار لوحة مفاتيح عام (ويندوز فقط) لبدء/إيقاف الإملاء من أي برنامج
+    if sys.platform.startswith("win"):
+        from app.hotkey import GlobalHotkey
+
+        hk = GlobalHotkey(on_trigger=api.vk_toggle, hotkey=api._hotkey)
+        holder["hotkey"] = hk
+        hk.start()
 
     # أيقونة الـ tray أولًا — ctypes خالص بدل الزر العائم (بلا WebView2 ثانية):
     # نقر يسار = بدء/إيقاف · يمين = قائمة (الوضع/فتح/خروج) · balloons بدل اللوحة.

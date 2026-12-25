@@ -36,6 +36,9 @@ if (!window.pywebview) {
       save_text: async () => "/home/user/مُملي-نص.txt",
       save_srt: async () => "/home/user/مُملي-ترجمة.srt",
       set_speed: async () => true,
+      set_hotkey: async (k) => ({ ok: true, hotkey: k, label: k }),
+      set_beep: async (v) => v,
+      set_hotwords: async () => true,
       live_start: async () => ({ active: true, committed: "", partial: "", seconds: 0 }),
       live_state: async () => ({ active: true, committed: "مرحبا بكم في برنامج مملي ", partial: "للكمبيوتر", seconds: 5, error: null }),
       live_stop: async () => ({ active: false, committed: "مرحبا بكم في برنامج مملي للكمبيوتر", partial: "", seconds: 0, error: null }),
@@ -337,16 +340,56 @@ whenReady(async () => {
         sel.appendChild(o);
       });
     }
-    /* اللغة والسرعة المحفوظتان من التشغيل السابق */
+    /* اللغة والسرعة والإضافات المحفوظة من التشغيل السابق */
     if (info.lang) $("lang").value = info.lang;
     if (info.speed) renderSettingsSpeed(info.speed);
+    if (info.hotkey) {
+      $("hotkey").value = info.hotkey;
+      updateHotkeyHint(info.hotkey_label || info.hotkey);
+    }
+    if (typeof info.beep === "boolean") renderSettingsBeep(info.beep);
+    if (typeof info.hotwords === "string") $("hotwords").value = info.hotwords;
     if (info.models_dir) $("set-models").textContent = info.models_dir;
   } catch {}
 });
 
 /* ============================== إعدادات ============================== */
 function renderSettingsMode(mode) {
-  function renderSettingsSpeed(speed) {
+  function updateHotkeyHint(label) {
+  const el = $("hk-hint");
+  if (!el) return;
+  el.textContent = !label || label === "معطّل" ? "بلا اختصار" : label;
+}
+
+function renderSettingsBeep(on) {
+  const bOn = $("beep-on"), bOff = $("beep-off");
+  if (!bOn || !bOff) return;
+  bOn.classList.toggle("on", !!on); bOn.setAttribute("aria-checked", String(!!on));
+  bOff.classList.toggle("on", !on); bOff.setAttribute("aria-checked", String(!on));
+}
+
+$("hotkey").onchange = async () => {
+  try {
+    const res = await api().set_hotkey($("hotkey").value);
+    if (res && res.label) updateHotkeyHint(res.label);
+  } catch {}
+};
+
+$("beep-on").onclick = async () => {
+  try { renderSettingsBeep(await api().set_beep(true)); } catch {}
+};
+$("beep-off").onclick = async () => {
+  try { renderSettingsBeep(await api().set_beep(false)); } catch {}
+};
+
+$("save-hotwords").onclick = async () => {
+  try {
+    const ok = await api().set_hotwords($("hotwords").value);
+    if (ok) flash($("save-hotwords"), "✓ حُفظت");
+  } catch {}
+};
+
+function renderSettingsSpeed(speed) {
   document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
     const on = b.dataset.speed === speed;
     b.classList.toggle("on", on);
@@ -369,6 +412,40 @@ document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
     b.setAttribute("aria-checked", String(on));
   });
 }
+
+function updateHotkeyHint(label) {
+  const el = $("hk-hint");
+  if (!el) return;
+  el.textContent = !label || label === "معطّل" ? "بلا اختصار" : label;
+}
+
+function renderSettingsBeep(on) {
+  const bOn = $("beep-on"), bOff = $("beep-off");
+  if (!bOn || !bOff) return;
+  bOn.classList.toggle("on", !!on); bOn.setAttribute("aria-checked", String(!!on));
+  bOff.classList.toggle("on", !on); bOff.setAttribute("aria-checked", String(!on));
+}
+
+$("hotkey").onchange = async () => {
+  try {
+    const res = await api().set_hotkey($("hotkey").value);
+    if (res && res.label) updateHotkeyHint(res.label);
+  } catch {}
+};
+
+$("beep-on").onclick = async () => {
+  try { renderSettingsBeep(await api().set_beep(true)); } catch {}
+};
+$("beep-off").onclick = async () => {
+  try { renderSettingsBeep(await api().set_beep(false)); } catch {}
+};
+
+$("save-hotwords").onclick = async () => {
+  try {
+    const ok = await api().set_hotwords($("hotwords").value);
+    if (ok) flash($("save-hotwords"), "✓ حُفظت");
+  } catch {}
+};
 
 function renderSettingsSpeed(speed) {
   document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
