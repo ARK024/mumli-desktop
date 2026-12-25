@@ -1,0 +1,515 @@
+"""اختبارات شاملة للوحدات الأساسية (مستقلة — تُشغَّل بـ `python tests/test_suite.py`)."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app import (  # noqa: E402
+    asr,
+    commands,
+    formatters,
+    grammar,
+    hotkey,
+    mouse,
+    router,
+    spacing,
+    storage,
+    system_actions,
+    talon_rules,
+    user_commands,
+)
+
+
+def test_grammar() -> None:
+    # أرقام عربية/مصرية/إنجليزية/هندية
+    assert grammar.parse_number("٣") == 3
+    assert grammar.parse_number("تلات") == 3
+    assert grammar.parse_number("five") == 5
+    assert grammar.parse_number("99") == grammar.MAX_REPEAT
+
+    g = grammar.match_grammar("امسح ٣ كلمات")
+    assert g and g.keys == ("ctrl", "backspace") and g.count == 3, g
+    g = grammar.match_grammar("امسح تلات كلمات")
+    assert g and g.keys == ("ctrl", "backspace") and g.count == 3, g
+    g = grammar.match_grammar("delete 4 words")
+    assert g and g.keys == ("ctrl", "backspace") and g.count == 4, g
+    g = grammar.match_grammar("تراجع ٣ مرات")
+    assert g and g.keys == ("ctrl", "z") and g.count == 3, g
+    g = grammar.match_grammar("undo twice")
+    assert g and g.keys == ("ctrl", "z") and g.count == 2, g
+    g = grammar.match_grammar("انزل ٥ سطور")
+    assert g and g.keys == ("enter",) and g.count == 5, g
+    g = grammar.match_grammar("امسح كلمتين")
+    assert g and g.keys == ("ctrl", "backspace") and g.count == 2, g
+    g = grammar.match_grammar("تبويب رقم 4")
+    assert g and g.keys == ("ctrl", "4") and g.count == 1, g
+    g = grammar.match_grammar("كرر 3 مرات")
+    assert g and g.kind == "repeat_last" and g.count == 3, g
+    g = grammar.match_grammar("حرف ميم")
+    assert g and g.kind == "spell" and g.text == "م", g
+    g = grammar.match_grammar("letter alpha")
+    assert g and g.kind == "spell" and g.text == "a", g
+    # أمان: الكلام العادي الذي يحتوي رقمًا لا يُخطف كأمر
+    assert grammar.match_grammar("اشتريت 3 كتب جديدة") is None
+    assert grammar.match_grammar("الساعة 5 مساء") is None
+
+    # سلاسل الأوامر المتتابعة (آمنة ضد الجمل العادية)
+    ch = grammar.resolve_chain("امسح كلمتين ثم انزل 3 سطور")
+    assert ch and len(ch) == 2, ch
+    assert ch[0].keys == ("ctrl", "backspace") and ch[0].count == 2
+    assert ch[1].keys == ("enter",) and ch[1].count == 3
+    ch2 = grammar.resolve_chain("انسخ ثم الصق")
+    assert ch2 and [a.keys for a in ch2] == [("ctrl", "c"), ("ctrl", "v")], ch2
+    ch3 = grammar.resolve_chain("delete 2 words then undo twice")
+    assert ch3 and len(ch3) == 2, ch3
+    assert grammar.resolve_chain("ذهبت إلى البيت ثم رجعت") is None
+    assert grammar.resolve_chain("امسح كلمتين ثم أكلت تفاحة") is None
+
+
+def test_spacing() -> None:
+    sp = spacing.SmartSpacer()
+    assert sp.format_chunk("مرحبا") == "مرحبا"
+    assert sp.format_chunk("بكم") == " بكم"
+    assert sp.format_chunk(".") == "."
+    assert sp.format_chunk("كيف") == " كيف"
+    assert sp.format_chunk("حالك  يا  صديقي ؟") == " حالك يا صديقي؟"
+    sp.note_newline()
+    assert sp.format_chunk("سطر") == "سطر"
+    sp.reset()
+    assert sp.format_chunk("(") == "("
+    assert sp.format_chunk("تجربة") == "تجربة"
+    assert sp.format_chunk(")") == ")"
+
+
+def test_storage() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        assert storage.load_history(base) == []
+        items = [{"time": "10:00", "text": f"نص {i}"} for i in range(25)]
+        storage.save_history(base, items)
+        loaded = storage.load_history(base)
+        assert len(loaded) == storage.HISTORY_LIMIT
+        assert loaded[0]["text"] == "نص 0"
+
+    sn = storage.parse_snippets("إيميلي = test@example.com\nتوقيعي: أحمد")
+    assert sn[commands.normalize("إيميلي")] == "test@example.com"
+    assert sn[commands.normalize("توقيعي")] == "أحمد"
+
+    rules = storage.parse_replacements("مملى = مُملي\nمُملي للكمبيوتر = مُملي للحاسوب")
+    assert storage.apply_replacements("مملى", rules) == "مُملي"
+    assert storage.apply_replacements("مُملي للكمبيوتر", rules) == "مُملي للحاسوب"
+
+
+def test_commands_and_meta() -> None:
+    assert commands.match("تمام انسخ", "command") is not None
+    assert commands.match("حدد", "command") is None
+    assert commands.match_symbol("انسح آخر كلمة")[1] == ["@ctrl+backspace"]
+    assert commands.match_symbol("امسح السطر")[1] == ["@home", "@shift+end", "@backspace"]
+    assert commands.match_symbol("المبلغ يساوي مئة") is None
+    assert commands.match_meta("arabic", "code")[1:3] == ("lang", "ar")
+    assert commands.match_meta("إنجليزي", "dictate")[1:3] == ("lang", "en")
+    assert commands.match_meta("I speak arabic", "dictate") is None
+
+
+def test_mouse_user_subtitles_hotkey() -> None:
+    assert mouse.parse_grid_digit("تسعة") == 9
+    r = mouse.subdivide_rect((0, 0, 900, 900), 5)
+    assert mouse.rect_center(r) == (450, 450)
+
+    uc = user_commands.parse_user_commands("افتح جوجل = url:https://google.com")
+    assert user_commands.match_user_command("افتح حوجل", uc)[1] == ["url:https://google.com"]
+    assert user_commands._open_url("file:///etc/passwd") is False
+    assert user_commands.match_app_command("تبويب جديد", "Google Chrome")[0] == "متصفح"
+    assert user_commands.match_app_command("علق السطر", "Google Chrome") is None
+
+    segs = [{"start": 0.16, "end": 2.5, "text": "مرحبا"}]
+    assert "00:00:00,160 --> 00:00:02,500" in asr.segments_to_srt(segs)
+    assert asr.segments_to_vtt(segs).startswith("WEBVTT\n\n")
+    assert hotkey.normalize_hotkey("F9") == "f9"
+
+
+def test_system_actions_and_scoped_commands() -> None:
+    out = system_actions.expand_placeholders(
+        "تقرير {weekday} {date} ({year}-{month}-{day}) الساعة {time} — {clipboard}",
+        clipboard_text="ملاحظة",
+    )
+    for token in ("{weekday}", "{date}", "{year}", "{month}", "{day}", "{time}", "{clipboard}"):
+        assert token not in out, out
+    assert out.endswith("— ملاحظة"), out
+    assert system_actions.expand_placeholders("بلا متغيرات") == "بلا متغيرات"
+
+    # اختبار إجراءات sleep و note داخل أوامر المستخدم
+    with tempfile.TemporaryDirectory() as tmp:
+        nd = Path(tmp)
+        written: list[str] = []
+        ok = user_commands.execute_user_actions(
+            ["sleep:0.01", "note:اشتري لبن {year}", "مرحبا"],
+            write_text_fn=written.append,
+            notes_dir=nd,
+        )
+        assert ok is True
+        assert written == ["مرحبا"]
+        note_text = storage.notes_path(nd).read_text(encoding="utf-8")
+        assert "اشتري لبن" in note_text and "{" not in note_text, note_text
+
+    # أمان المنصات غير ويندوز
+    assert system_actions.is_power_saver() is False
+    assert system_actions.set_power_throttling(True) is False
+    assert system_actions.set_thread_priority(system_actions.THREAD_ABOVE_NORMAL) is False
+    assert system_actions.get_process_priority() is None
+    assert system_actions.set_process_priority(None) is False
+
+    # أوامر مخصّصة لكل برنامج بنطاقات [chrome] / [code]
+    raw = """
+    افتح جوجل = url:https://google.com
+    [chrome]
+    احفظ = @ctrl+s
+    [code]
+    احفظ = @ctrl+k
+    """
+    g, sc = user_commands.parse_user_commands_scoped(raw)
+    assert "افتح جوجل" in g and "chrome" in sc and "code" in sc
+    packed = user_commands.parse_user_commands(raw)
+    assert user_commands.match_user_command("احفظ", packed, window_title="Google Chrome")[1] == [
+        "@ctrl+s"
+    ]
+    assert user_commands.match_user_command(
+        "احفظ", packed, window_title="main.py - Visual Studio Code"
+    )[1] == ["@ctrl+k"]
+    assert user_commands.match_user_command("احفظ", packed, window_title="Notepad") is None
+
+
+def test_talon_rules_and_hot_reload() -> None:
+    import os
+    import time
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "commands"
+        reg = talon_rules.RuleRegistry(d)
+        reg.ensure_dir_and_example()
+        assert (d / "example.mumli").is_file()
+        assert reg.reload() == 0  # المثال كلّه معلّق بـ #
+
+        f = d / "browser.mumli"
+        f.write_text(
+            "app: chrome, edge\n"
+            "mode: command, dictate\n"
+            "---\n"
+            "احفظ الصفحة: @ctrl+s\n"
+            "دور في يوتيوب عن {text}: url:https://www.youtube.com/results?search_query={text_url}\n",
+            encoding="utf-8",
+        )
+        assert reg.reload() == 2
+
+        # يطابق داخل chrome فقط
+        hit = reg.match("احفظ الصفحة", window_title="Google Chrome", mode="dictate")
+        assert hit and hit[1] == ["@ctrl+s"] and hit[2] == "browser.mumli", hit
+        assert reg.match("احفظ الصفحة", window_title="Notepad", mode="dictate") is None
+        assert reg.match("احفظ الصفحة", window_title="Google Chrome", mode="code") is None
+
+        # التقاط {text} مع ترميز الرابط {text_url}
+        hit2 = reg.match(
+            "دور في يوتيوب عن تعليم بايثون",
+            window_title="Google Chrome",
+            mode="command",
+            clipboard_text="CLIP",
+        )
+        assert hit2 is not None, hit2
+        assert hit2[1][0].startswith("url:https://www.youtube.com/results?search_query="), hit2
+        assert "%D8%AA%D8%B9%D9%84%D9%8A%D9%85" in hit2[1][0], hit2
+
+        # إعادة التحميل التلقائي فور تعديل الملف (Hot Reload)
+        old_mtime = f.stat().st_mtime
+        f.write_text(
+            "---\n"
+            "ملاحظة {text}: - {date}: {text} ({clipboard})\n",
+            encoding="utf-8",
+        )
+        os.utime(f, (old_mtime + 2, old_mtime + 2))
+        _ = time.time()
+        hit3 = reg.match("ملاحظة تجربة جديدة", clipboard_text="مرجع")
+        assert hit3 and "تجربة جديدة (مرجع)" in hit3[1][0], hit3
+        assert "{date}" not in hit3[1][0]
+
+        # منع قاعدة {text} عارية تبتلع كل الكلام
+        assert talon_rules.parse_rule_text("{text}: @enter") == []
+
+        # قوائم ديناميكية .list + بدائل (افتح|شغل) + فحص الأخطاء
+        (d / "sites.list").write_text(
+            "يوتيوب: https://www.youtube.com\n"
+            "جيميل: https://mail.google.com\n",
+            encoding="utf-8",
+        )
+        (d / "alt.mumli").write_text(
+            "(افتح|شغل) {sites}: url:{sites}\n"
+            "اليوم: اليوم هو {weekday} {year}\n"
+            "سطر ناقص\n"
+            "افتح {missing}: @enter\n"
+            "رابط سيء: url:file:///etc/passwd\n",
+            encoding="utf-8",
+        )
+        reg.reload(force=True)
+        st = reg.stats
+        assert st["lists"] == 1 and st["errors"] == 3, st
+
+        h_alt1 = reg.match("افتح يوتيوب")
+        h_alt2 = reg.match("شغل جيميل")
+        assert h_alt1 and h_alt1[1] == ["url:https://www.youtube.com"], h_alt1
+        assert h_alt2 and h_alt2[1] == ["url:https://mail.google.com"], h_alt2
+        assert reg.match("افتح موقع غير موجود") is None
+
+
+def test_formatters() -> None:
+    assert formatters.camel("get user id") == "getUserId"
+    assert formatters.pascal("get user id") == "GetUserId"
+    assert formatters.snake("get user id") == "get_user_id"
+    assert formatters.constant("api base url") == "API_BASE_URL"
+    assert formatters.kebab("main header") == "main-header"
+    assert formatters.dot_case("app config json") == "app.config.json"
+    assert formatters.slash_path("src app main") == "src/app/main"
+    assert formatters.smash("no spaces here") == "nospaceshere"
+    assert formatters.quoted(" hello ") == '"hello"'
+    assert formatters.paren(" x ") == "(x)"
+
+    # مطابقة الكلمة المفردة (وضع الخطوتين) — عربي وإنجليزي
+    assert formatters.match_fmt("camel") == "camelCase"
+    assert formatters.match_fmt("سنيك") == "snake_case"
+    assert formatters.match_fmt("ثابت") == "CONSTANT_CASE"
+    assert formatters.match_fmt("دوت كيس") == "dot.case"
+    assert formatters.match_fmt("كلمة عادية") is None
+
+    # مطابقة الصيغة الفورية في جملة واحدة
+    assert formatters.match_inline_fmt("snake get user id") == ("snake_case", "get_user_id")
+    assert formatters.match_inline_fmt("constant api base url") == (
+        "CONSTANT_CASE",
+        "API_BASE_URL",
+    )
+    assert formatters.match_inline_fmt("dot case app config") == ("dot.case", "app.config")
+    assert formatters.match_inline_fmt("path src app") == ("slash/path", "src/app")
+    assert formatters.match_inline_fmt("كامل كيس my var") == ("camelCase", "myVar")
+    assert formatters.match_inline_fmt("camel get user id.") == ("camelCase", "getUserId")
+    # أمان: الجمل العادية والكلمة المفردة لا تُمسّ
+    assert formatters.match_inline_fmt("snake") is None
+    assert formatters.match_inline_fmt("hello world") is None
+    assert formatters.match_inline_fmt("مرحبا يا صديقي") is None
+
+
+def test_router() -> None:
+    class FakeGrid:
+        def __init__(self) -> None:
+            self.active = False
+            self.events: list[tuple[str, object]] = []
+
+        def show(self) -> None:
+            self.active = True
+            self.events.append(("show", None))
+
+        def hide(self) -> None:
+            self.active = False
+            self.events.append(("hide", None))
+
+        def zoom(self, digit: int) -> None:
+            self.events.append(("zoom", digit))
+
+        def reset(self) -> None:
+            self.events.append(("reset", None))
+
+        def click_center(self, button: str = "left", double: bool = False) -> None:
+            self.events.append(("click_center", (button, double)))
+            self.active = False
+
+    class FakeApi:
+        def __init__(self) -> None:
+            self._sleeping = False
+            self._grid = FakeGrid()
+            self._cmd_show = ""
+            self._cmd_until = 0.0
+            self.events: list[tuple[str, object]] = []
+
+        def _flash_cmd(self, label: str, secs: float = 1.6) -> None:
+            self._cmd_show = label
+            self.events.append(("flash", label))
+
+        def _tray_notify(self, title: str, body: str) -> None:
+            self.events.append(("notify", title))
+
+        def _cancel_pending_command(self) -> None:
+            self.events.append(("cancel", None))
+
+        def _run_meta(self, kind: str, value: str) -> None:
+            self.events.append(("meta", (kind, value)))
+
+    # دورة النوم / الاستيقاظ / الإيقاف أثناء النوم
+    api = FakeApi()
+    assert router.handle_sleep_wake(api, "كلام عادي") is False
+    assert router.handle_sleep_wake(api, "نام") is True and api._sleeping is True
+    assert router.handle_sleep_wake(api, "أي كلام يُتجاهل") is True and api._sleeping is True
+    assert router.handle_sleep_wake(api, "اصحى") is True and api._sleeping is False
+    assert router.handle_sleep_wake(api, "نوم") is True and api._sleeping is True
+    assert router.handle_sleep_wake(api, "إيقاف") is True and api._sleeping is False
+    assert ("meta", ("stop", "")) in api.events
+
+    # دورة شبكة الماوس: فتح ← تقريب ← إعادة ← نقر ← إغلاق
+    api2 = FakeApi()
+    assert router.handle_mouse(api2, "الشبكة") is True and api2._grid.active is True
+    assert router.handle_mouse(api2, "خمسة") is True
+    assert router.handle_mouse(api2, "رجع") is True
+    assert router.handle_mouse(api2, "اضغط") is True and api2._grid.active is False
+    assert router.handle_mouse(api2, "الشبكة") is True and api2._grid.active is True
+    assert router.handle_mouse(api2, "اقفل الشبكة") is True and api2._grid.active is False
+    assert api2._grid.events == [
+        ("show", None),
+        ("zoom", 5),
+        ("reset", None),
+        ("click_center", ("left", False)),
+        ("show", None),
+        ("hide", None),
+    ], api2._grid.events
+
+
+def test_dispatchers_and_notes() -> None:
+    import threading
+
+    with tempfile.TemporaryDirectory() as tmp:
+        nd = Path(tmp)
+        empty_rules = talon_rules.RuleRegistry(nd / "commands")
+
+        class FakeRouterApi:
+            def __init__(self) -> None:
+                self._sleeping = False
+                self._grid = type("G", (), {"active": False})()
+                self._cmd_show = ""
+                self._cmd_until = 0.0
+                self._cmd_buf = ""
+                self._cmd_timer = None
+                self._cmd_pending = ""
+                self._fmt = ""
+                self._fmt_until = 0.0
+                self._mode = "code"
+                self.current_lang = "en"
+                self._snippets = {commands.normalize("توقيعي"): "تحياتي — {weekday}"}
+                self._rules = empty_rules
+                self._user_cmds: dict[str, list[str]] = {}
+                self._notes_dir = nd
+                self._last_written_len = 0
+                self._last_action = None
+                self._write_lock = threading.Lock()
+                self.written: list[str] = []
+                self.armed: list[str] = []
+                self.flashed: list[str] = []
+
+            def _flash_cmd(self, label: str, secs: float = 1.6) -> None:
+                self._cmd_show = label
+                self.flashed.append(label)
+
+            def _tray_notify(self, title: str, body: str) -> None:
+                pass
+
+            def _cancel_pending_command(self) -> None:
+                pass
+
+            def _cancel_pending_command_timer_only(self) -> None:
+                self._cmd_timer = None
+
+            def _arm_pending(self, show: str, run: object) -> None:
+                self.armed.append(show)
+                self._cmd_timer = object()
+
+            def _write_text(self, text: str, dest: object, insert: object) -> None:
+                self.written.append(text)
+
+            def _run_meta(self, kind: str, value: str) -> None:
+                pass
+
+            def _run_symbol(self, actions: list[str], dest: object, insert: object) -> None:
+                pass
+
+        api = FakeRouterApi()
+        # وضع الكود: صيغة فورية + صيغة من خطوتين + إلغاء أمر معلّق بالكلام المتابع
+        router.dispatch_code(api, "snake get user id", None, None)
+        assert api.written[-1] == "get_user_id", api.written
+        router.dispatch_code(api, "constant", None, None)
+        assert api._fmt == "CONSTANT_CASE"
+        router.dispatch_code(api, "api base url", None, None)
+        assert api.written[-1] == "API_BASE_URL", api.written
+        # محاكاة كلام متابَع يلغي أمرًا معلّقًا ويكتب النص المعلّق
+        api._cmd_timer = object()
+        api._cmd_pending = "run"
+        router.dispatch_code(api, "fast", None, None)
+        assert api.written[-2:] == ["run", "fast"], api.written
+
+        # وضع الإملاء: اختصار نصي مع {weekday} + حفظ ملاحظة صوتية فورية بالتاء المربوطة
+        api._mode = "dictate"
+        api.current_lang = "ar"
+        api.written.clear()
+        router.dispatch_dictate(api, "توقيعي", None, None)
+        assert len(api.written) == 1 and api.written[0].startswith("تحياتي — "), api.written
+        assert "{weekday}" not in api.written[0]
+        router.dispatch_dictate(api, "سجل ملاحظة مراجعة الخطة غدًا", None, None)
+        saved = storage.notes_path(nd).read_text(encoding="utf-8")
+        assert "مراجعة الخطة غدًا" in saved, saved
+
+        # وضع الأوامر: لا يكتب الكلام غير المطابق ويعرضه فقط
+        api._mode = "command"
+        api.written.clear()
+        router.dispatch_command(api, "كلمة غير مفهومة", None)
+        assert api.written == [] and api._cmd_show.startswith("؟"), api._cmd_show
+
+
+def test_quick_command_builder_and_backup() -> None:
+    act, err = user_commands.build_command_action("url", "youtube.com")
+    assert act == "url:https://youtube.com" and err == ""
+    assert user_commands.build_command_action("url", "not a url")[0] is None
+    assert user_commands.build_command_action("keys", "Ctrl+Shift+T")[0] == "@ctrl+shift+t"
+    assert user_commands.build_command_action("app", "notepad")[0] == "app:notepad"
+    assert user_commands.build_command_action("note", "شراء لبن")[0] == "note:شراء لبن"
+    assert user_commands.build_command_action("text", "تحياتي")[0] == "تحياتي"
+
+    raw = ""
+    raw = user_commands.append_command_line(raw, "افتح كروم", "app:chrome")
+    raw = user_commands.append_command_line(raw, "احفظ", "@ctrl+s", scope="chrome")
+    raw = user_commands.append_command_line(raw, "توقيعي", "تحياتي")  # يُوضع قبل [chrome]
+    entries = user_commands.list_command_entries(raw)
+    assert [e["phrase"] for e in entries] == ["افتح كروم", "توقيعي", "احفظ"], entries
+    assert entries[1]["scope"] == "" and entries[2]["scope"] == "chrome"
+
+    # حذف آخر أمر داخل [chrome] يُنظّف العنوان الفارغ تلقائيًا
+    trimmed = user_commands.remove_command_line(raw, int(entries[2]["line"]))
+    assert "[chrome]" not in trimmed, trimmed
+    assert "توقيعي = تحياتي" in trimmed
+
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "backup"
+        saved = storage.write_backup_json(p, {"lang": "ar", "speed": "fast"})
+        assert saved.endswith(".json")
+        data, berr = storage.read_backup_json(Path(saved))
+        assert berr == "" and data == {"lang": "ar", "speed": "fast"}
+
+
+def main() -> None:
+    tests = [
+        test_grammar,
+        test_spacing,
+        test_storage,
+        test_commands_and_meta,
+        test_mouse_user_subtitles_hotkey,
+        test_system_actions_and_scoped_commands,
+        test_talon_rules_and_hot_reload,
+        test_formatters,
+        test_router,
+        test_dispatchers_and_notes,
+        test_quick_command_builder_and_backup,
+    ]
+    for fn in tests:
+        fn()
+        print(f"✓ {fn.__name__}")
+    print(f"✅ نجحت كل الاختبارات ({len(tests)}/{len(tests)})")
+
+
+if __name__ == "__main__":
+    main()

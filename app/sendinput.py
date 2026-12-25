@@ -200,7 +200,10 @@ VK: dict[str, int] = {
     "space": 0x20, "delete": 0x2E, "home": 0x24, "end": 0x23,
     "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
     "pgup": 0x21, "pgdn": 0x22, "f5": 0x74, "f6": 0x75,
-    "ctrl": VK_CONTROL, "alt": 0x12, "shift": 0x10,
+    "ctrl": VK_CONTROL, "alt": 0x12, "shift": 0x10, "win": 0x5B,
+    "volup": 0xAF, "voldown": 0xAE, "volmute": 0xAD,
+    "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1,
+    "printscr": 0x2C,
     "a": 0x41, "c": 0x43, "t": 0x54, "v": VK_V, "w": 0x57,
     "x": 0x58, "y": 0x59, "z": 0x5A, "r": 0x52, "s": 0x53,
 }
@@ -209,6 +212,34 @@ for _ch in "abcdefghijklmnopqrstuvwxyz":
     VK.setdefault(_ch, ord(_ch.upper()))
 VK.update({"/": 0xBF, ";": 0xBA, "=": 0xBB, ",": 0xBC, ".": 0xBE,
            "-": 0xBD, "'": 0xDE, "`": 0xC0, "\\": 0xDC, "[": 0xDB, "]": 0xDD})
+
+
+def backspace_n(count: int) -> bool:
+    """إرسال `count` ضغطة Backspace لحذف آخر جملة بدقة."""
+    if _user32() is None or count <= 0:
+        return False
+    n = min(int(count), 400)
+    vk_bs = VK["backspace"]
+    for i in range(0, n, 32):
+        chunk = min(32, n - i)
+        items: list[INPUT] = []
+        for _ in range(chunk):
+            items.append(_key(vk_bs, 0))
+            items.append(_key(vk_bs, KEYEVENTF_KEYUP))
+        if not _send(items, f"حذف {chunk}"):
+            return False
+    return True
+
+
+def lock_screen() -> bool:
+    """قفل شاشة ويندوز فورًا."""
+    u = _user32()
+    if u is None:
+        return False
+    try:
+        return bool(u.LockWorkStation())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def send_chord(keys: list[str]) -> bool:

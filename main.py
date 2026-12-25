@@ -159,8 +159,10 @@ class EngineCache:
         from app.audio import load_audio
 
         t0 = time.perf_counter()
+        from app import system_actions
+
         # خيط تحسيني: أدنى أولوية حتى لا يسابق صوت الإملاء الحيّ على النواة
-        _set_thread_priority(_THREAD_BELOW_NORMAL)
+        system_actions.set_thread_priority(system_actions.THREAD_BELOW_NORMAL)
         try:
             pcm = load_audio(resource_dir() / "app" / "warmup.wav")
             s = eng.create_session(langs=resolve_langs(lang),
@@ -180,7 +182,7 @@ class EngineCache:
         except Exception as ex:  # noqa: BLE001 — تسخين تحسّني لا يُفشل التحميل
             _boot(f"تسخين المحرّك مُتجاهل ({ex})")
         finally:
-            _set_thread_priority(0)
+            system_actions.set_thread_priority(0)
 
     def get(self, lang: str) -> Engine:
         if lang not in LANG_MODELS:
@@ -269,134 +271,13 @@ def default_low_cpu(speed: str | None = None) -> int:
             return max(0, min(2, int(env)))
         except ValueError:
             pass
+    from app import system_actions
+
     if speed in _SPEED_TO_LOW_CPU:
         return _SPEED_TO_LOW_CPU[speed]
-    if _is_power_saver():
+    if system_actions.is_power_saver():
         return 2
     return 2
-
-
-def _is_power_saver() -> bool:
-    """هل وضع توفير الطاقة في ويندوز مفعّل الآن؟"""
-    if not sys.platform.startswith("win"):
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class _SPS(ctypes.Structure):
-            _fields_ = [
-                ("ACLineStatus", ctypes.c_ubyte),
-                ("BatteryFlag", ctypes.c_ubyte),
-                ("BatteryLifePercent", ctypes.c_ubyte),
-                ("SystemStatusFlag", ctypes.c_ubyte),
-                ("BatteryLifeTime", wintypes.DWORD),
-                ("BatteryFullLifeTime", wintypes.DWORD),
-            ]
-
-        st = _SPS()
-        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
-            return bool(st.SystemStatusFlag)
-    except Exception:  # noqa: BLE001
-        pass
-    return False
-
-
-def _set_power_throttling(disable: bool) -> bool:
-    """طلب من ويندوز عدم تبطيء العملية (EcoQoS) أثناء الإملاء فقط."""
-    if not sys.platform.startswith("win"):
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class _PT(ctypes.Structure):
-            _fields_ = [
-                ("Version", wintypes.ULONG),
-                ("ControlMask", wintypes.ULONG),
-                ("StateMask", wintypes.ULONG),
-            ]
-
-        k = ctypes.windll.kernel32
-        k.GetCurrentProcess.restype = ctypes.c_void_p
-        k.SetProcessInformation.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
-        ]
-        k.SetProcessInformation.restype = ctypes.c_bool
-        pt = _PT(Version=1, ControlMask=1, StateMask=0 if disable else 1)
-        # ProcessPowerThrottling = 4
-        return bool(k.SetProcessInformation(
-            k.GetCurrentProcess(), 4, ctypes.byref(pt), ctypes.sizeof(pt)
-        ))
-    except Exception:  # noqa: BLE001
-        return False
-
-
-# -------------------------- أولويات المعالج (ويندوز) ------------------------- #
-_ABOVE_NORMAL_CLASS = 0x00008000
-_THREAD_ABOVE_NORMAL = 1    # THREAD_PRIORITY_ABOVE_NORMAL
-_THREAD_BELOW_NORMAL = -1   # THREAD_PRIORITY_BELOW_NORMAL
-
-
-def _set_thread_priority(prio: int) -> bool:
-    """أولوية الخيط الجاري (1=أعلى من العادي، -1=أدنى) — no-op على غير ويندوز.
-
-    خيوط الإملاء (العامل + الكتابة) أعلى من خيوط التحسين (التسخين)، فلا يسرق
-    التسخين أنوية المعالج من الصوت على جهاز بطيء بناولين — قِيس: تأخّر19 ث
-    في أول جلسة كان يتقاطع فيها تسخين اللغتين مع الكلام.
-    """
-    if not sys.platform.startswith("win"):
-        return False
-    try:
-        import ctypes
-
-        k = ctypes.windll.kernel32
-        k.GetCurrentThread.argtypes = []
-        k.GetCurrentThread.restype = ctypes.c_void_p
-        k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        k.SetThreadPriority.restype = ctypes.c_bool
-        return bool(k.SetThreadPriority(k.GetCurrentThread(), prio))
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _get_process_priority() -> int | None:
-    """أولوية عملية Mumli الحالية (للإرجاع عند الإيقاف) أو None."""
-    if not sys.platform.startswith("win"):
-        return None
-    try:
-        import ctypes
-
-        k = ctypes.windll.kernel32
-        k.GetCurrentProcess.argtypes = []
-        k.GetCurrentProcess.restype = ctypes.c_void_p
-        k.GetPriorityClass.argtypes = [ctypes.c_void_p]
-        k.GetPriorityClass.restype = ctypes.c_uint32
-        got = int(k.GetPriorityClass(k.GetCurrentProcess()))
-        return got or None  # 0 = فشل — لا نُعيد فئة غير صالحة
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _set_process_priority(cls: int | None) -> bool:
-    """ضبط أولوية عملية Mumli — تُرفع أثناء الإملاء وتُستعاد عند الإيقاف.
-
-    الأولوية تشمل كل خيوط العملية بما فيها خيوط محرّك Rust، فتنافس WebView2
-    (عملية منفصلة) والتسخين يميل لصالح فك ترميز الصوت أولًا.
-    """
-    if cls is None or not sys.platform.startswith("win"):
-        return False
-    try:
-        import ctypes
-
-        k = ctypes.windll.kernel32
-        k.GetCurrentProcess.argtypes = []
-        k.GetCurrentProcess.restype = ctypes.c_void_p
-        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        k.SetPriorityClass.restype = ctypes.c_bool
-        return bool(k.SetPriorityClass(k.GetCurrentProcess(), int(cls)))
-    except Exception:  # noqa: BLE001
-        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -438,6 +319,7 @@ class LiveDictation:
         self._prio_prev: int | None = None  # أولوية العملية قبل رفعها للإملاء
         self._speed: str = "fast"
         self._hotwords: str = ""
+        self._mic: str = ""
 
     def set_speed(self, speed: str) -> None:
         if speed in _SPEED_TO_LOW_CPU:
@@ -446,9 +328,25 @@ class LiveDictation:
     def set_hotwords(self, text: str) -> None:
         self._hotwords = (text or "").strip()
 
+    def set_mic(self, name: str) -> None:
+        self._mic = (name or "").strip()
+
+    def _resolve_mic(self, sd: Any) -> int | None:
+        if not self._mic:
+            return None
+        try:
+            for idx, dev in enumerate(sd.query_devices()):
+                if dev.get("max_input_channels", 0) > 0 and dev.get("name") == self._mic:
+                    return idx
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     def _effective_low_cpu(self) -> int:
+        from app import system_actions
+
         # إذا كان توفير الطاقة مفعّلًا في ويندوز، نتحوّل تلقائيًا للسرعة القصوى
-        if _is_power_saver():
+        if system_actions.is_power_saver():
             return 2
         return default_low_cpu(self._speed)
 
@@ -496,20 +394,32 @@ class LiveDictation:
 
             self._worker = threading.Thread(target=self._run, daemon=True)
             self._worker.start()
-            self._stream = sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                blocksize=block, callback=_on_audio,
-            )
+            dev_idx = self._resolve_mic(sd)
+            stream_kw: dict[str, Any] = {
+                "samplerate": SAMPLE_RATE, "channels": 1, "dtype": "float32",
+                "blocksize": block, "callback": _on_audio,
+            }
+            if dev_idx is not None:
+                stream_kw["device"] = dev_idx
+            try:
+                self._stream = sd.InputStream(**stream_kw)
+            except Exception:  # noqa: BLE001 — المايك المختار فُصل: ارجع للافتراضي
+                stream_kw.pop("device", None)
+                self._stream = sd.InputStream(**stream_kw)
             self._stream.start()
+        from app import system_actions
+
         # أثناء الإملاء: عملية Mumli أعلى أولوية من WebView2 والتسخين —
         # كل خيوطها (بما فيها خيوط محرّك Rust) تفوز في نزاع الأنوية.
-        self._prio_prev = _get_process_priority()
-        _set_process_priority(_ABOVE_NORMAL_CLASS)
-        _set_power_throttling(True)
+        self._prio_prev = system_actions.get_process_priority()
+        system_actions.set_process_priority(system_actions.ABOVE_NORMAL_CLASS)
+        system_actions.set_power_throttling(True)
         return self.state()
 
     def start_simulated(self, lang: str, pcm: np.ndarray) -> dict[str, Any]:
         """وضع اختبار: بثّ محاكى من ملف صوتي بنفس إيقاع المايك (بدون جهاز صوت)."""
+        from app import system_actions
+
         with self._lock:
             if self.active:
                 return self.state()
@@ -517,9 +427,9 @@ class LiveDictation:
             self._worker = threading.Thread(target=self._run, daemon=True)
             self._worker.start()
         threading.Thread(target=self._feed_sim, args=(pcm,), daemon=True).start()
-        self._prio_prev = _get_process_priority()
-        _set_process_priority(_ABOVE_NORMAL_CLASS)
-        _set_power_throttling(True)
+        self._prio_prev = system_actions.get_process_priority()
+        system_actions.set_process_priority(system_actions.ABOVE_NORMAL_CLASS)
+        system_actions.set_power_throttling(True)
         return self.state()
 
     def _feed_sim(self, pcm: np.ndarray) -> None:
@@ -625,12 +535,13 @@ class LiveDictation:
                     self.error = str(ex)
                 self._session.close()
                 self._session = None
+        from app import system_actions
         from app.asr import words_to_text
 
         if self._prio_prev is not None:
-            _set_process_priority(self._prio_prev)  # نُرجع الأولوية كم كانت
+            system_actions.set_process_priority(self._prio_prev)  # نُرجع الأولوية كم كانت
             self._prio_prev = None
-        _set_power_throttling(False)  # إعادة توفير الطاقة بعد انتهاء الإملاء
+        system_actions.set_power_throttling(False)  # إعادة توفير الطاقة بعد انتهاء الإملاء
         print(
             f"[diag] تشخيص: تأخر أقصى={max(self.max_lag, self.lag):.2f}s | "
             f"عيّنات مهجورة={self.dropped} (كل عيّنة 0.1s صوت) | "
@@ -642,7 +553,9 @@ class LiveDictation:
 
     # ------------------------------ التشغيل ---------------------------- #
     def _run(self) -> None:
-        _set_thread_priority(_THREAD_ABOVE_NORMAL)  # خيط المعالجة يسبق غيره
+        from app import system_actions
+
+        system_actions.set_thread_priority(system_actions.THREAD_ABOVE_NORMAL)
         while True:
             item = self._queue.get()
             if item is None:
@@ -747,23 +660,6 @@ class JobCancelled(Exception):
     """أُلغيت عملية التفريغ من المستخدم."""
 
 
-def _play_chime(start: bool) -> None:
-    """نغمة قصيرة خفيفة عند بدء/إيقاف الإملاء (ويندوز فقط، بلا تعطيل الخيط)."""
-    if not sys.platform.startswith("win"):
-        return
-
-    def _beep() -> None:
-        try:
-            import winsound
-
-            freq, dur = (880, 65) if start else (520, 75)
-            winsound.Beep(freq, dur)
-        except Exception:  # noqa: BLE001 — جهاز بلا سماعة/صوت
-            pass
-
-    threading.Thread(target=_beep, daemon=True, name="mumli-chime").start()
-
-
 class Api:
     """تُستدعى من الواجهة (خيط pywebview) — كل العمل الثقيل في خيوط منفصلة."""
 
@@ -786,6 +682,27 @@ class Api:
         self._beep = bool(settings.get("beep", True))
         self._hotwords = str(settings.get("hotwords") or "").strip()
         self.live.set_hotwords(self._hotwords)
+        from app import mouse, spacing, storage, user_commands
+
+        self._snippets_raw = str(settings.get("snippets") or "").strip()
+        self._snippets = storage.parse_snippets(self._snippets_raw)
+        self._user_cmds_raw = str(settings.get("user_commands") or "").strip()
+        self._user_cmds = user_commands.parse_user_commands(self._user_cmds_raw)
+        self._autofix_raw = str(settings.get("autofix") or "").strip()
+        self._autofix = storage.parse_replacements(self._autofix_raw)
+        self._grid = mouse.MouseGrid()
+        self._spacer = spacing.SmartSpacer()
+        self._mic = str(settings.get("mic") or "").strip()
+        self.live.set_mic(self._mic)
+        self._sleeping = False
+        self._last_written_len = 0
+        self._last_action: Any = None
+        from app import talon_rules
+
+        self._notes_dir = base_dir()
+        self._rules = talon_rules.RuleRegistry(self._notes_dir / "commands")
+        self._rules.reload()
+        self._history: list[dict[str, str]] = storage.load_history(self._notes_dir)
         self._last_segments: list[dict[str, Any]] = []
         self._fg: Any = None  # هدف الكتابة (التطبيق الذي كان مركّزًا عند النقر)
         self._vk_error: str | None = None
@@ -847,7 +764,227 @@ class Api:
             "hotkey_label": hotkey_label(self._hotkey),
             "beep": self._beep,
             "hotwords": self._hotwords,
+            "snippets": self._snippets_raw,
+            "user_commands": self._user_cmds_raw,
+            "autofix": self._autofix_raw,
+            "rules_stats": self._rules.stats,
+            "autostart": __import__(
+                "app.storage", fromlist=["is_autostart_enabled"]
+            ).is_autostart_enabled(),
+            "mic": self._mic,
+            "microphones": self.list_microphones(),
+            "commands_help": __import__(
+                "app.user_commands", fromlist=["cheat_sheet"]
+            ).cheat_sheet(),
         }
+
+    def open_commands_folder(self) -> dict[str, Any]:
+        """إنشاء مجلد الأوامر مع مثال جاهز وفتحه للمستخدم."""
+        d = self._rules.ensure_dir_and_example()
+        self._rules.reload(force=True)
+        opened = False
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(d))  # noqa: S606
+                opened = True
+        except Exception:  # noqa: BLE001
+            opened = False
+        return {"ok": opened, "path": str(d), "stats": self._rules.stats}
+
+    def reload_rules(self) -> dict[str, int]:
+        self._rules.reload(force=True)
+        st = self._rules.stats
+        print(f"[rules] أُعيد التحميل: {st['files']} ملف · {st['rules']} قاعدة", flush=True)
+        return st
+
+    def set_autofix(self, text: str) -> bool:
+        from app import storage
+
+        self._autofix_raw = (text or "").strip()
+        self._autofix = storage.parse_replacements(self._autofix_raw)
+        _save_settings({"autofix": self._autofix_raw})
+        print(f"[ctx] قواعد تصحيح تلقائي: {len(self._autofix)}", flush=True)
+        return True
+
+    def set_autostart(self, enabled: bool) -> bool:
+        from app import storage
+
+        ok = storage.set_autostart(bool(enabled), ROOT)
+        return storage.is_autostart_enabled() if ok else False
+
+    def speak(self, text: str) -> bool:
+        from app import system_actions
+
+        return system_actions.speak_text(text)
+
+    def backup_settings(self) -> str | None:
+        import webview
+
+        from app import storage
+
+        win = self._win.get("window")
+        if win is None:
+            return None
+        try:
+            res = win.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename="mumli-backup.json",
+                file_types=("نسخة إعدادات مُملي (*.json)",),
+            )
+        except Exception:
+            return None
+        if not res:
+            return None
+        return storage.write_backup_json(Path(str(res[0])), _load_settings())
+
+    def restore_settings(self) -> dict[str, Any]:
+        import webview
+
+        from app import storage
+
+        win = self._win.get("window")
+        if win is None:
+            return {"ok": False, "error": ""}
+        try:
+            res = win.create_file_dialog(
+                webview.OPEN_DIALOG,
+                allow_multiple=False,
+                file_types=("نسخة إعدادات مُملي (*.json)", "الكل (*.*)"),
+            )
+        except Exception:
+            return {"ok": False, "error": ""}
+        if not res:
+            return {"ok": False, "error": ""}
+        raw, err = storage.read_backup_json(Path(str(res[0])))
+        if raw is None:
+            return {"ok": False, "error": err}
+        _save_settings(raw)
+        self._reload_settings_from_disk()
+        return {"ok": True, "info": self.info()}
+
+    def _reload_settings_from_disk(self) -> None:
+        from app import storage, user_commands
+        from app.hotkey import normalize_hotkey
+
+        s = _load_settings()
+        if s.get("lang") in LANG_MODELS:
+            self.current_lang = s["lang"]
+        if s.get("speed") in _SPEED_TO_LOW_CPU:
+            self._speed = s["speed"]
+            self.live.set_speed(self._speed)
+        if s.get("mode") in ("dictate", "command", "code"):
+            self._mode = s["mode"]
+        self._hotkey = normalize_hotkey(s.get("hotkey"))
+        hk = self._win.get("hotkey")
+        if hk is not None:
+            hk.set_hotkey(self._hotkey)
+        self._beep = bool(s.get("beep", True))
+        self._hotwords = str(s.get("hotwords") or "").strip()
+        self.live.set_hotwords(self._hotwords)
+        self._snippets_raw = str(s.get("snippets") or "").strip()
+        self._snippets = storage.parse_snippets(self._snippets_raw)
+        self._user_cmds_raw = str(s.get("user_commands") or "").strip()
+        self._user_cmds = user_commands.parse_user_commands(self._user_cmds_raw)
+        self._autofix_raw = str(s.get("autofix") or "").strip()
+        self._autofix = storage.parse_replacements(self._autofix_raw)
+        self._mic = str(s.get("mic") or "").strip()
+        self.live.set_mic(self._mic)
+
+    def list_microphones(self) -> list[str]:
+        from app import storage
+
+        return storage.list_input_microphones()
+
+    def set_mic(self, name: str) -> bool:
+        self._mic = (name or "").strip()
+        self.live.set_mic(self._mic)
+        _save_settings({"mic": self._mic})
+        print(f"[audio] الميكروفون ← {self._mic or 'الافتراضي'}", flush=True)
+        return True
+
+    def export_history(self) -> str | None:
+        if not self._history:
+            return "خطأ: السجل فارغ."
+        lines = [f"[{it.get('time', '')}] {it.get('text', '')}" for it in self._history]
+        return self.save_text("\n".join(lines))
+
+    def set_user_commands(self, text: str) -> bool:
+        from app import user_commands
+
+        self._user_cmds_raw = (text or "").strip()
+        self._user_cmds = user_commands.parse_user_commands(self._user_cmds_raw)
+        _save_settings({"user_commands": self._user_cmds_raw})
+        print(f"[user-cmd] أوامر خاصة محفوظة: {len(self._user_cmds)}", flush=True)
+        return True
+
+    def add_quick_command(
+        self, phrase: str, kind: str, value: str, scope: str = ""
+    ) -> dict[str, Any]:
+        """إضافة أمر خاص بسهولة من الواجهة بدون كتابة صيغ أو تعديل ملفات."""
+        from app import user_commands
+
+        p = (phrase or "").strip()
+        if not p:
+            return {"ok": False, "error": "اكتب الجملة اللي هتقولها أولًا."}
+        action, err = user_commands.build_command_action(kind, value)
+        if action is None:
+            return {"ok": False, "error": err}
+        self._user_cmds_raw = user_commands.append_command_line(
+            self._user_cmds_raw, p, action, scope=scope
+        )
+        self._user_cmds = user_commands.parse_user_commands(self._user_cmds_raw)
+        _save_settings({"user_commands": self._user_cmds_raw})
+        print(f"[user-cmd] أُضيف أمر جديد: {p!r} ← {action!r}", flush=True)
+        return {
+            "ok": True,
+            "user_commands": self._user_cmds_raw,
+            "entries": user_commands.list_command_entries(self._user_cmds_raw),
+        }
+
+    def remove_quick_command(self, line_index: int) -> dict[str, Any]:
+        """حذف أمر خاص بضغطة واحدة من القائمة السهلة."""
+        from app import user_commands
+
+        self._user_cmds_raw = user_commands.remove_command_line(
+            self._user_cmds_raw, int(line_index)
+        )
+        self._user_cmds = user_commands.parse_user_commands(self._user_cmds_raw)
+        _save_settings({"user_commands": self._user_cmds_raw})
+        return {
+            "ok": True,
+            "user_commands": self._user_cmds_raw,
+            "entries": user_commands.list_command_entries(self._user_cmds_raw),
+        }
+
+    def set_snippets(self, text: str) -> bool:
+        from app import storage
+
+        self._snippets_raw = (text or "").strip()
+        self._snippets = storage.parse_snippets(self._snippets_raw)
+        _save_settings({"snippets": self._snippets_raw})
+        print(f"[ctx] اختصارات نصية محفوظة: {len(self._snippets)}", flush=True)
+        return True
+
+    def get_history(self) -> list[dict[str, str]]:
+        return list(self._history)
+
+    def clear_history(self) -> bool:
+        from app import storage
+
+        self._history = []
+        storage.save_history(base_dir(), [])
+        return True
+
+    def _record_history(self, text: str) -> None:
+        from app import storage
+
+        clean = (text or "").strip()
+        if not clean:
+            return
+        entry = {"time": time.strftime("%H:%M"), "text": clean}
+        self._history.insert(0, entry)
+        self._history = self._history[:storage.HISTORY_LIMIT]
+        storage.save_history(base_dir(), self._history)
 
     def set_speed(self, speed: str) -> bool:
         if speed in _SPEED_TO_LOW_CPU:
@@ -875,6 +1012,23 @@ class Api:
         self._beep = bool(enabled)
         _save_settings({"beep": self._beep})
         return self._beep
+
+    def test_beep(self) -> bool:
+        from app import system_actions
+
+        system_actions.play_chime(True)
+        return True
+
+    def open_app_folder(self) -> bool:
+        """فتح مجلد البرنامج للوصول السريع إلى السجل والإعدادات."""
+        folder = str(base_dir())
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(folder)  # noqa: S606
+                return True
+            return False
+        except Exception:  # noqa: BLE001
+            return False
 
     def set_hotwords(self, text: str) -> bool:
         clean = (text or "").strip()
@@ -1011,6 +1165,7 @@ class Api:
         self._fg = target
         self._typed = 0
         self._typed_text = ""
+        self._spacer.reset()
         self._focus_warned = False
         self._discard_writes = False
         self._lag_warned = False
@@ -1034,7 +1189,9 @@ class Api:
 
         # التغذية الراجعة عبر أيقونة الـ tray — بلا نافئة WebView2 ثانية
         if self._beep:
-            _play_chime(True)
+            from app import system_actions
+
+            system_actions.play_chime(True)
         self._tray_recording(True)
         self._tray_notify(
             "بدأ الإملاء",
@@ -1079,12 +1236,12 @@ class Api:
 
     def _writer_loop(self) -> None:
         """خيط الكتابة: يصرَف النص المُلتزم فورًا إلى التطبيق المركّز."""
-        from app import focus, insert
+        from app import focus, insert, system_actions
 
         stop = self._writer_stop
         if stop is None:
             return
-        _set_thread_priority(_THREAD_ABOVE_NORMAL)  # الكتابة تسبق الخلفية
+        system_actions.set_thread_priority(system_actions.THREAD_ABOVE_NORMAL)
         while not stop.is_set():
             try:
                 self._check_lag()
@@ -1139,38 +1296,30 @@ class Api:
         self._cmd_run = None
         self._fmt, self._fmt_until = "", 0.0
 
+    def _flash_cmd(self, label: str, secs: float = 1.6) -> None:
+        self._cmd_show = label
+        self._cmd_until = time.time() + secs
+
+    def _handle_mouse(self, text: str, allow_suffix: bool = False) -> bool:
+        from app import router
+
+        return router.handle_mouse(self, text, allow_suffix=allow_suffix)
+
+    def _handle_sleep_wake(self, text: str) -> bool:
+        from app import router
+
+        return router.handle_sleep_wake(self, text)
+
+    def _handle_system_and_smart(self, text: str, allow_suffix: bool = False) -> bool:
+        from app import router
+
+        return router.handle_system_and_smart(self, text, allow_suffix=allow_suffix)
+
     def _command(self, text: str, dest: Any) -> None:
-        """وضع الأوامر: مطابقة بأوامر النظام ثم جدول مغلق + عرض 400ms."""
-        from app import commands
+        """وضع الأوامر — مُدار عبر `app/router.py`."""
+        from app import router
 
-        self._cmd_buf = (self._cmd_buf + " " + text).strip()[-60:]
-
-        meta = commands.match_meta(self._cmd_buf, mode="command")
-        if meta is not None:
-            label, kind, value = meta
-            self._cmd_buf = ""
-            print(f"[cmd] أمر نظام مطابق: {label} ← {text!r}", flush=True)
-            self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
-            return
-
-        hit = commands.match(self._cmd_buf)
-        if hit is None:
-            # لا تنفيذ — نعرض فقط ما سُمع حتى لا يُكتب نص غير مقصود
-            self._cmd_show = f"؟ {text.strip()[:24]}"
-            self._cmd_until = time.time() + 1.2
-            print(f"[cmd] غير مطابق: {self._cmd_buf!r}", flush=True)
-            return
-
-        label, actions = hit
-        self._cmd_buf = ""
-        print(f"[cmd] أمر مطابق: {label} ← {text!r} | هدف={dest!r}", flush=True)
-
-        def _run_hit() -> None:
-            with self._write_lock:
-                ok = commands.execute(actions)
-            print(f"[cmd] تنفيذ {label}: {'✓' if ok else '✗'}", flush=True)
-
-        self._arm_pending(f"🎛 {label}", _run_hit)
+        router.dispatch_command(self, text, dest)
 
     def _cancel_pending_command_timer_only(self) -> None:
         t = self._cmd_timer
@@ -1256,115 +1405,33 @@ class Api:
             self._write_text(text, dest, insert)
 
     def _write_text(self, text: str, dest: Any, insert: Any) -> None:
-        """كتابة حرفية في الهدف — مشترك بين وضعَي الإملاء والكود."""
-        if insert.write(text):
-            self._typed += len(text)
-            self._typed_text += text
-            print(f"[vk] كُتب ({self._typed}) في {dest!r}: {text.strip()[:60]}", flush=True)
+        """كتابة حرفية في الهدف مع تصحيح تلقائي وتنسيق مسافات ذكي."""
+        from app import storage
+
+        out = storage.apply_replacements(text, self._autofix) if self._autofix else text
+        out = self._spacer.format_chunk(out)
+        if not out:
+            return
+        if insert.write(out):
+            self._typed += len(out)
+            self._typed_text += out
+            self._last_written_len = len(out)
+            print(f"[vk] كُتب ({self._typed}) في {dest!r}: {out.strip()[:60]}", flush=True)
         else:
-            print("[vk] فشلت الكتابة:", text[:40], flush=True)
+            print("[vk] فشلت الكتابة:", out[:40], flush=True)
 
     def _code_write(self, text: str, dest: Any, focus: Any, insert: Any) -> None:
-        """وضع الكود: مطابقة بجدول الإنجليزي + **مؤقّت الإلغاء بالكلام المتابَع**.
+        """وضع الكود — مُدار عبر `app/router.py`."""
+        from app import router
 
-        المطابقة التامة قد تصطدم بجُمل مكتوبة (قول «run» وحدها قد تكون
-        معرّفًا لا أمر تشغيل). لذا: إن جاء كلام جديد قبل نافذة الـ400ms
-        فمعناه كان إملاءً — نُلغي الأمر ونكتب النصَين. والأمر الحقيقي يُنفَّذ
-        عند الصمت (كما يعمل أي صانع أوامر).
-        """
-        from app import commands, formatters
-
-        if self._cmd_timer is not None:
-            # كلام متابَع أثناء أمر معلّق → كان إملاءً، لا أمرًا
-            self._cancel_pending_command_timer_only()
-            pending, self._cmd_pending = self._cmd_pending, ""
-            self._cmd_show, self._cmd_until = "", 0.0
-            print("[cmd] كلام متابَع — أُلغي الأمر المعلّق وكتبه", flush=True)
-            if pending:
-                self._write_text(pending, dest, insert)
-
-        # أوامر النظام (أوضاع/لغات/إيقاف) — عربية رغم جدول الكود الإنجليزي
-        meta = commands.match_meta(text, mode="code")
-        if meta is not None:
-            label, kind, value = meta
-            self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب حرفيًا
-            print(f"[cmd] أمر نظام (كود) مطابق: {label} ← {text!r}", flush=True)
-            self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
-            return
-
-        # صيغة الكود (camelCase…): كلمة الصيغة تحضّر المقطع التالي
-        name = formatters.match_fmt(text)
-        if name:
-            self._fmt = name
-            self._fmt_until = time.time() + 3.0
-            self._cmd_show = f"⌨ {name} →"
-            self._cmd_until = time.time() + 3.0
-            print(f"[fmt] الصيغة التالية: {name}", flush=True)
-            return
-        if self._fmt:
-            if time.time() <= self._fmt_until:
-                out = formatters.apply(self._fmt, text)
-                self._fmt, self._fmt_until = "", 0.0
-                self._cmd_show, self._cmd_until = "", 0.0
-                print(f"[fmt] طُبّقت الصيغة: {out!r}", flush=True)
-                self._write_text(out, dest, insert)
-                return
-            self._fmt, self._cmd_show, self._cmd_until = "", "", 0.0  # انتهت
-
-        hit = commands.match(text, mode="code")
-        if hit is None:
-            self._write_text(text, dest, insert)
-            return
-
-        label, actions = hit
-        self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب بدل التنفيذ
-        print(f"[cmd] أمر كود مطابق: {label} ← {text!r}", flush=True)
-
-        def _run_hit() -> None:
-            with self._write_lock:
-                ok = commands.execute(actions)
-            print(f"[cmd] تنفيذ {label}: {'✓' if ok else '✗'}", flush=True)
-
-        self._arm_pending(f"⌨ {label}", _run_hit)
+        router.dispatch_code(self, text, dest, insert)
 
     # ------------------- وضع الإملاء: رموز + أوامر نظام ----------------- #
     def _dictate_write(self, text: str, dest: Any, insert: Any) -> None:
-        """وضع الإملاء: رموز وأوامر نظام بنافذة إلغاء — وإلا كتابة حرفية.
+        """وضع الإملاء — مُدار عبر `app/router.py`."""
+        from app import router
 
-        مطابقة **تامة فقط** على المقطع: إن طابق → نافذة 400ms؛ صمت = تنفيذ،
-        وكلام متابَع = كان إملاءً حرفيًا فيُكتب المقطع كلامًا (نفس آلية
-        وضع الكود) — فلا تُسرق عبارة من النثر.
-        """
-        from app import commands
-
-        if self._cmd_timer is not None:
-            # كلام متابَع أثناء نافذة معلّقة → كان إملاءً: نُلغي ونكتب المعلّق
-            self._cancel_pending_command_timer_only()
-            pending, self._cmd_pending = self._cmd_pending, ""
-            self._cmd_show, self._cmd_until = "", 0.0
-            print("[cmd] إملاء متابَع — أُلغي الأمر المعلّق وكتبه", flush=True)
-            if pending:
-                self._write_text(pending, dest, insert)
-
-        meta = commands.match_meta(text, mode="dictate")
-        if meta is not None:
-            label, kind, value = meta
-            self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب حرفيًا
-            print(f"[cmd] أمر نظام (إملاء) مطابق: {label} ← {text!r}", flush=True)
-            self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
-            return
-
-        hit = commands.match_symbol(text)
-        if hit is not None:
-            label, actions = hit
-            self._cmd_pending = text  # إن ألغاه كلام متابَع يُكتب الكلمة
-            print(f"[cmd] رمز مطابق: {label} ← {text!r} (نافذة إلغاء 400ms)", flush=True)
-            self._arm_pending(
-                f"🔣 {label}", lambda: self._run_symbol(actions, dest, insert)
-            )
-            return
-
-        self._write_text(text, dest, insert)
+        router.dispatch_dictate(self, text, dest, insert)
 
     def _run_symbol(self, actions: list[str], dest: Any, insert: Any) -> None:
         """تنفيذ رمز: النص يُكتب ويُعدّ في العدّاد (يبقى قياس replace صادقًا)."""
@@ -1378,6 +1445,9 @@ class Api:
                     commands.execute([act])
                 else:
                     self._write_text(act, dest, insert)
+            if any(x.startswith("@") for x in actions):
+                keys = [x for x in actions if x.startswith("@")]
+                self._last_action = lambda a=keys: commands.execute(a)
         print(f"[cmd] تنفيذ رمز: {' '.join(actions)!r}", flush=True)
 
     def _run_meta(self, kind: str, value: str) -> None:
@@ -1391,12 +1461,14 @@ class Api:
             if self.set_lang(value):
                 self._tray_notify("🌐 اللغة", LANG_LABELS.get(value, value))
         elif kind == "stop" and self.live.active:
+            self._cancel_pending_command()
             self.vk_paste()
 
     def vk_paste(self) -> dict[str, Any]:
         """إيقاف الإملاء — يُصرَف آخر ما تبقّى ثم يُطفأ خيط الكتابة."""
         from app import focus, insert
 
+        self._cancel_pending_command()
         st = self.live.stop()
         self._stop_writer()  # يُنهي ما في يده أولًا حتى لا يسبقه تصفير الهدف
         # نص أُلتزم أثناء الإيقاف نفسه — لا يُهمل
@@ -1406,7 +1478,9 @@ class Api:
         self._flush_deferred(focus, insert)  # فرصة أخيرة للمؤجَّل قبل تصفير الهدف
         fg, self._fg = self._fg, None
         if self._beep:
-            _play_chime(False)
+            from app import system_actions
+
+            system_actions.play_chime(False)
         self._tray_recording(False)
         self._tray_notify("انتهى الإملاء", f"كُتب {self._typed} حرف")
         print(
@@ -1415,6 +1489,7 @@ class Api:
             flush=True,
         )
         self._diag_replace(st)
+        self._record_history(self._typed_text or st.get("committed") or "")
         return st
 
     def _diag_replace(self, st: dict[str, Any]) -> None:
@@ -1470,6 +1545,7 @@ class Api:
         # الإلغاء أولًا قبل أي انتظار: أي أمر معلّق يُسقط فورًا ولا يُنفَّذ
         # حتى لو تأخّر إيقاف الجلسة بعد نافذة الـ400ms.
         self._cancel_pending_command()
+        self._grid.hide()
         self._discard_writes = True   # أي نص لاحق يُهمل — هذا إلغاء
         st = self.live.stop()
         self._stop_writer()
@@ -1486,13 +1562,18 @@ class Api:
         st["has_target"] = self._fg is not None
         # عنوان التطبيق الذي سيُكتب فيه — ليعرضه تبويب الإملاء أيضًا
         st["target_title"] = ""
+        st["app_profile"] = ""
         if self._fg:
             try:
-                from app import focus
+                from app import focus, user_commands
 
-                st["target_title"] = focus.get_title(self._fg) or ""
+                title = focus.get_title(self._fg) or ""
+                st["target_title"] = title
+                prof = user_commands.detect_profile(title)
+                st["app_profile"] = prof[0] if prof else "عام"
             except Exception:  # noqa: BLE001
                 pass
+        st["sleeping"] = self._sleeping
         st["error"] = st.get("error") or self._vk_error
         st["mode"] = self._mode
         now = time.time()
@@ -1604,6 +1685,35 @@ class Api:
         except Exception as ex:  # noqa: BLE001
             return f"خطأ: {ex}"
 
+    def save_vtt(self) -> str | None:
+        import webview
+
+        if not self._last_segments:
+            return "خطأ: لا توجد مقاطع مؤقّتة لحفظها."
+        win = self._win.get("window")
+        if win is None:
+            return None
+        try:
+            res = win.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename="مُملي-ترجمة.vtt",
+                file_types=("ملف ترجمة ويب (*.vtt)",),
+            )
+        except Exception:
+            return None
+        if not res:
+            return None
+        target = Path(str(res[0]))
+        if target.suffix.lower() != ".vtt":
+            target = target.with_suffix(".vtt")
+        try:
+            from app.asr import segments_to_vtt
+
+            target.write_text(segments_to_vtt(self._last_segments), encoding="utf-8")
+            return str(target)
+        except Exception as ex:  # noqa: BLE001
+            return f"خطأ: {ex}"
+
     def save_srt(self) -> str | None:
         import webview
 
@@ -1636,6 +1746,7 @@ class Api:
     def shutdown(self) -> None:
         """إيقاف كل الخيوط عند الخروج — بلا نداءات مفقودة."""
         self._cancel_pending_command()
+        self._grid.hide()
         self._discard_writes = True
         self._stop_writer()
         hk = self._win.get("hotkey")
@@ -1675,9 +1786,11 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
             autotest_live: str | None = None, autotest_vk: str | None = None,
             autotest_focus: str | None = None) -> int:
     _boot("دخول run_gui")
+    from app import system_actions
+
     print(
         f"[sys] المعالج: {os.cpu_count()} منطقي | خيوط المحرّك: {default_threads()} | "
-        f"توفير الطاقة: {'نعم' if _is_power_saver() else 'لا'} | "
+        f"توفير الطاقة: {'نعم' if system_actions.is_power_saver() else 'لا'} | "
         f"SIMD: {_simd_info()}",
         flush=True,
     )
@@ -1780,7 +1893,11 @@ def run_gui(models_dir: Path, lib_path: Path | None, autotest: str | None = None
                 langs = [api.current_lang] + [
                     l for l in LANG_MODELS if l != api.current_lang
                 ]
-                for l in langs:
+                for i, l in enumerate(langs):
+                    # لا ننافس خيط الإملاء الحي على معالج بنواتين — ننتظر هدوء الجلسة
+                    if i > 0:
+                        while api.live.active:
+                            time.sleep(0.5)
                     api.engines.get(l)
             except Exception as ex:  # noqa: BLE001
                 print(f"[boot] التحميل المسبق فشل: {ex}", flush=True)

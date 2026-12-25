@@ -506,6 +506,21 @@ def segments_to_srt(segments: Iterable[dict[str, Any]]) -> str:
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
+def segments_to_vtt(segments: Iterable[dict[str, Any]]) -> str:
+    """تحويل مقاطع مؤقّتة إلى صيغة WebVTT للويب ويوتيوب."""
+    blocks: list[str] = ["WEBVTT"]
+    for seg in segments:
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+        start = _fmt_srt_time(float(seg.get("start", 0.0))).replace(",", ".")
+        end = _fmt_srt_time(
+            max(float(seg.get("end", 0.0)), float(seg.get("start", 0.0)) + 0.2)
+        ).replace(",", ".")
+        blocks.append(f"{start} --> {end}\n{text}")
+    return "\n\n".join(blocks) + "\n"
+
+
 def _as_float32_mono(pcm: np.ndarray) -> np.ndarray:
     a = np.asarray(pcm, dtype=np.float32)
     if a.ndim > 1:

@@ -26,6 +26,7 @@
   <symbol id="i-pen" viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
   <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M10 14h4"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></symbol>
 </svg>
 
 <header>
@@ -52,6 +53,9 @@
   </button>
   <button role="tab" data-tab="settings" aria-selected="false" aria-controls="tab-settings" title="اللغة والوضع والمظهر">
     <svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span class="t">إعدادات</span>
+  </button>
+  <button role="tab" data-tab="guide" aria-selected="false" aria-controls="tab-guide" title="كل طرق استخدام البرنامج ومميزاته">
+    <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="t">الدليل</span>
   </button>
 </nav>
 
@@ -86,9 +90,12 @@
       <textarea id="text" readonly spellcheck="false" placeholder="سيظهر النص هنا…" aria-label="النص المفرَّغ"></textarea>
       <div class="actions">
         <button id="copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
+        <button id="speak-file"><span class="t">اقرأ النص</span></button>
         <button id="save"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كملف .txt</span></button>
         <button id="save-srt" hidden><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كترجمة .srt</span></button>
+        <button id="save-vtt" hidden><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كـ .vtt</span></button>
         <button id="again" class="ghost"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span class="t">تفريغ ملف آخر</span></button>
+        <span id="file-stats" class="badge" hidden></span>
       </div>
     </div>
 
@@ -106,6 +113,8 @@
         </button>
         <div id="live-timer" class="timer" hidden aria-live="off">00:00</div>
         <span id="live-target" class="live-target"><svg class="ic" aria-hidden="true"><use href="#i-target"/></svg><span class="t"> الهدف: —</span></span>
+        <span id="live-profile" class="badge" hidden>عام</span>
+        <span id="live-cmd" class="badge cmd-badge" hidden></span>
       </div>
     </div>
 
@@ -116,7 +125,23 @@
       <p id="live-placeholder" class="placeholder">اضغط المايك — يُكتب النص في التطبيق المركّز، وتظهر نسخة هنا.</p>
       <div class="actions">
         <button id="live-copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
+        <button id="live-speak"><span class="t">اقرأ</span></button>
         <button id="live-clear" class="ghost"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg><span class="t">مسح</span></button>
+        <span id="live-stats" class="badge" hidden></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="job-head">
+        <h2><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t"> آخر الإملاءات</span></h2>
+        <div class="actions-inline">
+          <button id="hist-export" class="ghost"><span class="t">تصدير</span></button>
+          <button id="hist-clear" class="ghost"><span class="t">مسح السجل</span></button>
+        </div>
+      </div>
+      <input id="hist-search" class="hist-search" type="search" placeholder="ابحث داخل السجل…" aria-label="بحث في سجل الإملاءات">
+      <div id="hist-list" class="hist-list">
+        <p class="placeholder">سيظهر سجل آخر ما أمليته هنا لنسخه سريعًا.</p>
       </div>
     </div>
 
@@ -169,6 +194,13 @@
       </div>
 
       <div class="set-row">
+        <label class="set-label" for="mic-select">الميكروفون</label>
+        <select id="mic-select" title="اختيار الميكروفون المستخدم في الإملاء">
+          <option value="">الافتراضي للنظام</option>
+        </select>
+      </div>
+
+      <div class="set-row">
         <label class="set-label" for="hotkey">اختصار البدء والإيقاف</label>
         <select id="hotkey" dir="ltr" title="اختصار لوحة المفاتيح لبدء وإيقاف الإملاء من أي برنامج">
           <option value="ctrl+alt+m">Ctrl+Alt+M</option>
@@ -183,6 +215,7 @@
         <div class="seg" role="radiogroup" aria-labelledby="lbl-beep">
           <button class="seg-btn on" id="beep-on" role="radio" aria-checked="true"><span class="t">تشغيل</span></button>
           <button class="seg-btn" id="beep-off" role="radio" aria-checked="false"><span class="t">إيقاف</span></button>
+          <button class="seg-btn" id="beep-test" title="تجربة صوت النغمة"><span class="t">تجربة</span></button>
         </div>
       </div>
 
@@ -191,6 +224,78 @@
         <textarea id="hotwords" class="hotwords-box" spellcheck="false" placeholder="اكتب كل اسم أو مصطلح في سطر (أو افصل بينها بفاصلة)…"></textarea>
         <div class="actions">
           <button id="save-hotwords" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ الكلمات</span></button>
+        </div>
+      </div>
+
+      <div class="set-row set-col">
+        <label class="set-label" for="snippets">اختصارات نصية جاهزة (الاختصار = الجملة الكاملة)</label>
+        <textarea id="snippets" class="hotwords-box" spellcheck="false" placeholder="مثال: إيميلي = name@example.com"></textarea>
+        <div class="actions">
+          <button id="save-snippets" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ الاختصارات</span></button>
+        </div>
+      </div>
+
+      <div class="set-row set-col">
+        <span class="set-label">إضافة أمر صوتي جديد بسهولة (بدون كتابة ملفات)</span>
+        <div class="quick-cmd-form">
+          <input id="qc-phrase" class="qc-input" type="text" placeholder="لما تقول: مثلًا «افتح يوتيوب» أو «توقيعي»">
+          <select id="qc-kind" class="qc-input" aria-label="نوع الإجراء">
+            <option value="text">اكتب جملة جاهزة</option>
+            <option value="url">افتح موقع</option>
+            <option value="app">افتح برنامج</option>
+            <option value="keys">اختصار كيبورد</option>
+            <option value="note">احفظ ملاحظة</option>
+          </select>
+          <input id="qc-value" class="qc-input" type="text" placeholder="اكتب الجملة اللي عايز البرنامج يكتبها…">
+          <select id="qc-scope" class="qc-input" aria-label="أين يعمل الأمر">
+            <option value="">في كل البرامج</option>
+            <option value="chrome">جوه كروم</option>
+            <option value="word">جوه وورد</option>
+            <option value="notepad">جوه المفكرة</option>
+            <option value="code">جوه برنامج البرمجة</option>
+          </select>
+          <button id="qc-add-btn" class="primary"><span class="t">➕ أضف الأمر</span></button>
+        </div>
+        <p id="qc-msg" class="hint qc-msg" hidden></p>
+        <div id="qc-list" class="qc-list"></div>
+        <details class="qc-advanced">
+          <summary>تعديل قائمة الأوامر يدويًا (للمتقدّمين)</summary>
+          <textarea id="user-commands" class="hotwords-box" spellcheck="false" placeholder="افتح جوجل = url:https://google.com&#10;افتح المفكرة = app:notepad&#10;احفظ واقفل = @ctrl+s, @ctrl+w"></textarea>
+          <div class="actions">
+            <button id="save-user-commands" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ الأوامر</span></button>
+          </div>
+        </details>
+      </div>
+
+      <div class="set-row set-col">
+        <label class="set-label" for="autofix">تصحيح تلقائي للأخطاء المتكررة (الغلط = الصح)</label>
+        <textarea id="autofix" class="hotwords-box" spellcheck="false" placeholder="مثال: مملى = مُملي&#10;كومبيوتر = كمبيوتر"></textarea>
+        <div class="actions">
+          <button id="save-autofix" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ التصحيحات</span></button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label" id="lbl-autostart">تشغيل تلقائي مع ويندوز</span>
+        <div class="seg" role="radiogroup" aria-labelledby="lbl-autostart">
+          <button class="seg-btn" id="auto-on" role="radio" aria-checked="false"><span class="t">تشغيل</span></button>
+          <button class="seg-btn on" id="auto-off" role="radio" aria-checked="true"><span class="t">إيقاف</span></button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label">ملفات الأوامر المرنة (بأسلوب تالون) <span id="rules-stats" class="badge">0 ملف · 0 قاعدة</span></span>
+        <div class="actions-inline">
+          <button id="open-rules-btn" class="ghost"><span class="t">فتح المجلد + مثال</span></button>
+          <button id="reload-rules-btn" class="ghost"><span class="t">إعادة تحميل</span></button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span class="set-label">نسخة احتياطية للإعدادات</span>
+        <div class="actions-inline">
+          <button id="backup-btn" class="ghost"><span class="t">حفظ نسخة</span></button>
+          <button id="restore-btn" class="ghost"><span class="t">استرجاع</span></button>
         </div>
       </div>
 
@@ -213,8 +318,165 @@
       <div class="set-row"><span class="set-label">مجلد النماذج</span><span id="set-models" class="set-val" dir="ltr">…</span></div>
       <div class="set-row"><span class="set-label">السجل</span><span class="set-val" dir="ltr">mumli.log</span></div>
       <div class="set-row"><span class="set-label">الإعدادات</span><span class="set-val" dir="ltr">settings.json</span></div>
+      <div class="set-row">
+        <span class="set-label">ملفات البرنامج</span>
+        <button id="open-folder" class="ghost"><span class="t">فتح المجلد</span></button>
+      </div>
       <p class="hint"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> كل المعالجة داخل جهازك — لا يُرسل أي صوت أو نص.</p>
     </div>
+
+  </section>
+
+  <!-- ==================== الدليل الشامل ==================== -->
+  <section id="tab-guide" hidden role="tabpanel" aria-label="دليل الاستخدام والميزات">
+
+    <div class="card">
+      <h2><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="t"> دليل مُملي الشامل — كل الميزات وطرق الاستخدام</span></h2>
+      <p class="hint">كل شيء يعمل على جهازك من غير إنترنت. ابحث عن أي ميزة أو أمر بالأسفل:</p>
+      <input id="guide-search" class="hist-search guide-search" type="search" placeholder="ابحث مثلًا: ماوس · فيديو · قوسين · نوافذ · اختصار · تهجئة…" aria-label="بحث في دليل الاستخدام">
+    </div>
+
+    <div id="guide-sections" class="guide-grid">
+
+      <div class="card guide-card">
+        <h3>١) البداية السريعة</h3>
+        <ul class="guide-list">
+          <li><b>لبدء أو إيقاف الإملاء في أي برنامج:</b> اضغط أيقونة مُملي بجانب الساعة أسفل الشاشة، أو اضغط الاختصار <span class="kbd">Ctrl+Alt+M</span> (تقدر تغيّره من الإعدادات).</li>
+          <li><b>افتح البرنامج اللي عايز تكتب فيه الأول</b> (مثل المفكرة، وورد، واتساب، المتصفح)، وبعدين ابدأ الإملاء — الكلام هيتكتب مكان المؤشر مباشرة.</li>
+          <li><b>النغمة الخفيفة:</b> بتسمع نغمة أول ما يبدأ ونغمة لما يوقف (تقدر تجرّبها أو تقفلها من الإعدادات).</li>
+          <li><b>الإغلاق:</b> قفل النافذة بيخفي البرنامج جنب الساعة عشان يفضل جاهز فورًا؛ وللخروج النهائي اضغط كليك يمين على أيقونته واختر «خروج».</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٢) أوضاع العمل التلاتة (وبدّل بينهم بالصوت)</h3>
+        <ul class="guide-list">
+          <li><b>وضع إملاء:</b> يكتب كلامك نص عادي، وكمان ينفّذ أوامر التعديل والماوس والنظام لو قلتها لوحدها وسكتت لحظة. قل <b>«إملاء»</b> أو <b>«وضع الإملاء»</b>.</li>
+          <li><b>وضع أوامر:</b> ما بيكتبش نص — بينفّذ كل الأوامر مباشرة بدون تردد. قل <b>«أوامر»</b> أو <b>«وضع الأوامر»</b>.</li>
+          <li><b>وضع كود:</b> بيشتغل بالإنجليزي لرموز البرمجة واختصارات المحرر، ويدعم كتابة المتغيرات في جملة واحدة زي: <span class="kbd">camel get user id</span> → <span class="kbd">getUserId</span> · <span class="kbd">snake my var</span> → <span class="kbd">my_var</span> · <span class="kbd">constant api url</span> → <span class="kbd">API_URL</span> · <span class="kbd">kebab main header</span> → <span class="kbd">main-header</span> · <span class="kbd">dot case app config</span> → <span class="kbd">app.config</span> · <span class="kbd">path src app</span> → <span class="kbd">src/app</span>. قل <b>«كود»</b> أو <b>«وضع الكود»</b>.</li>
+          <li><b>تبديل اللغة بالصوت:</b> وأنت في العربي قل <b>«إنجليزي»</b> / <b>«الإنجليزية»</b>؛ وأنت في الإنجليزي أو وضع الكود قل <span class="kbd">Arabic</span> أو <span class="kbd">switch to Arabic</span> عشان يرجع للعربي فورًا.</li>
+          <li><b>الإيقاف والنوم:</b> قل <b>«إيقاف»</b> لقفل الجلسة، أو <b>«نام»</b> لإيقاف الكتابة مؤقتًا وبعدها <b>«اصحى»</b> للعودة فورًا.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٣) أوضاع السرعة وتوفير الطاقة</h3>
+        <ul class="guide-list">
+          <li><b>سرعة قصوى (الافتراضي):</b> أخف حاجة على البطارية والأجهزة الضعيفة — بيفك الجملة مرة واحدة أول ما تسكت ثُلث ثانية (أو بعد ٨ ثوانٍ كلام متواصل).</li>
+          <li><b>متوازن:</b> بيعرضلك كلام مؤقت وإنت بتتكلم مع تقليل الحمل على المعالج.</li>
+          <li><b>أعلى دقة:</b> متابعة لحظية كاملة ومناسب للأجهزة القوية.</li>
+          <li><b>توفير الطاقة التلقائي:</b> لو فعّلت توفير الطاقة في ويندوز، مُملي بيتحوّل لوحده للسرعة القصوى وبيطلب من النظام ما يبطّئهوش وقت الإملاء بس.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٤) تفريغ ملفات الصوت والفيديو + ملفات الترجمة</h3>
+        <ul class="guide-list">
+          <li>من تبويب <b>«تفريغ ملف»</b> اسحب أي ملف صوت أو فيديو وأفلته (أو اختاره بالزر): mp3 · m4a · wav · ogg · flac · mp4 · mkv · mov · webm…</li>
+          <li>بعد ما يخلص هتظهرلك إحصائية <b>عدد الكلمات والحروف</b> مع أزرار: <b>نسخ النص</b> · <b>اقرأ النص</b> · <b>حفظ كملف نصي</b>.</li>
+          <li><b>حفظ كترجمة (.srt):</b> يطلّع الكلام متقسّم بالتوقيت جاهز لبرامج المونتاج والترجمة.</li>
+          <li><b>حفظ كـ (.vtt):</b> صيغة ترجمة الويب الجاهزة للرفع على يوتيوب ومشغّلات الفيديو.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٥) التحكم في الماوس والشبكة المرقّمة</h3>
+        <ul class="guide-list">
+          <li><b>الشبكة:</b> قل <b>«الشبكة»</b> أو <b>«شبكة الماوس»</b> ← تظهر ٩ مربعات مرقّمة فوق الشاشة.</li>
+          <li><b>التقريب:</b> قل رقم المربع (<b>«واحد»</b> لحد <b>«تسعة»</b>) لتقريب الشبكة جواه، أو <b>«رجع»</b> للعودة للشاشة كلها، أو <b>«اقفل الشبكة»</b> لإلغائها.</li>
+          <li><b>النقر:</b> <b>«اضغط»</b> أو <b>«كليك»</b> · <b>«كليك يمين»</b> · <b>«دبل كليك»</b> (ينقر وسط المربع الحالي ويقفل الشبكة).</li>
+          <li><b>التحريك والتمرير والسحب:</b> <b>«انزل»</b> · <b>«اطلع»</b> · <b>«حرك يمين / يسار / فوق / تحت»</b> · <b>«اسحب»</b> · <b>«سيب الماوس»</b>.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٦) أوامر التعديل والتنقّل والرموز جوه الإملاء</h3>
+        <ul class="guide-list">
+          <li><b>المسح:</b> <b>«امسح»</b> · <b>«امسح حرف»</b> · <b>«امسح آخر كلمة»</b> · <b>«امسح آخر جملة»</b> · <b>«امسح السطر»</b> · <b>«امسح كل النص»</b>.</li>
+          <li><b>التحديد والنسخ:</b> <b>«اختار آخر كلمة»</b> · <b>«اختار السطر»</b> · <b>«تحديد الكل»</b> · <b>«انسخ»</b> · <b>«الصق»</b> · <b>«قص»</b>.</li>
+          <li><b>التراجع والحفظ:</b> <b>«تراجع»</b> · <b>«تراجع مرتين»</b> · <b>«أعد»</b> · <b>«احفظ الملف»</b>.</li>
+          <li><b>الأسطر والتنقّل:</b> <b>«سطر جديد»</b> / <b>«إنتر»</b> · <b>«سطرين»</b> · <b>«سطر جديد فوق»</b> · <b>«مسافة»</b> · <b>«أول السطر»</b> · <b>«آخر السطر»</b> · <b>«أول الملف»</b> · <b>«آخر الملف»</b> · <b>«صفحة فوق / تحت»</b> · <b>«كلمة يمين / يسار»</b>.</li>
+          <li><b>الترقيم والرموز (قولها لوحدها):</b> نقطة · فاصلة · علامة استفهام · تعجب · قولون · فاصلة منقوطة · قوسين · اقتباس · يساوي · زائد · شرطة · نجمة · نسبة.</li>
+          <li><b>تسامح ذكي:</b> لو حرف واحد اتسمع غلط في أمر طويل (زي «انسح آخر كلمة»)، البرنامج بيفهم قصدك وينفّذه صح.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٧) التحكم في الجهاز والصوت والنوافذ</h3>
+        <ul class="guide-list">
+          <li><b>الصوت والوسائط:</b> <b>«علي الصوت»</b> · <b>«وطي الصوت»</b> · <b>«اكتم الصوت»</b> · <b>«شغل الموسيقى»</b> / <b>«وقف الموسيقى»</b>.</li>
+          <li><b>الشاشة والجهاز:</b> <b>«لقطة شاشة»</b> · <b>«سطح المكتب»</b> · <b>«اقفل الشاشة»</b> · <b>«التطبيق الآخر»</b>.</li>
+          <li><b>ترتيب النوافذ:</b> <b>«كبّر النافذة»</b> · <b>«صغّر النافذة»</b> · <b>«نص يمين»</b> · <b>«نص شمال»</b> · <b>«اقفل النافذة»</b>.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٨) أوامر ذكية بتتغيّر لوحدها حسب البرنامج المفتوح</h3>
+        <ul class="guide-list">
+          <li><b>المتصفح (كروم / إيدج / فايرفوكس):</b> تبويب جديد · اقفل التبويب · رجّع التبويب · ارجع صفحة · صفحة قدام · حدّث الصفحة · شريط العنوان · تكبير · تصغير · التبويب التالي.</li>
+          <li><b>برامج الكتابة (وورد / المفكرة / مستندات):</b> احفظ · تخين / خط عريض · مائل · تحته خط · ابحث · اطبع.</li>
+          <li><b>برامج البرمجة:</b> احفظ · شغّل · علّق السطر · طرفية جديدة · افتح ملف · اقفل الملف · ابحث.</li>
+          <li><b>شارة البرنامج النشط:</b> بتظهرلك في تبويب الإملاء المباشر عشان تعرف أي حزمة أوامر شغّالة الآن.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>٩) أدوات ذكية إضافية (زي تالون ودراغون)</h3>
+        <ul class="guide-list">
+          <li><b>سلاسل أوامر في جملة واحدة:</b> قل <b>«امسح كلمتين ثم سطر جديد»</b> أو <b>«انسخ ثم الصق»</b> أو <span class="kbd">delete 2 words then new line</span> (ينفّذها كلها فقط لو كل خطوة صحيحة، فالكلام العادي آمن تمامًا).</li>
+          <li><b>أوامر بالأرقام والتكرار (محرّك القواعد الجديد):</b> <b>«امسح ٣ كلمات»</b> · <b>«امسح ٤ حروف»</b> · <b>«انزل ٥ سطور»</b> · <b>«تراجع ٣ مرات»</b> · <b>«٣ كلمات يمين / يسار»</b> · <b>«تبويب رقم ٤»</b> · <b>«علي الصوت ٥»</b> · <b>«كرّر ٣ مرات»</b> · <span class="kbd">delete 3 words</span> · <span class="kbd">undo 2 times</span>.</li>
+          <li><b>تكرار آخر أمر:</b> قل <b>«تاني»</b> أو <b>«كرّر»</b> عشان تعيد آخر أمر نفّذته فورًا.</li>
+          <li><b>التاريخ والوقت:</b> <b>«تاريخ اليوم»</b> · <b>«الساعة كام»</b> · <b>«التاريخ والوقت»</b>.</li>
+          <li><b>ملاحظات صوتية سريعة (بدون إنترنت):</b> قل <b>«سجل ملاحظة [كلامك]»</b> تتحفظ فورًا بالتاريخ والوقت في ملف ملاحظاتك، و<b>«افتح ملاحظاتي»</b> لفتحها.</li>
+          <li><b>تكبير وتصغير ونسخ سريع:</b> <b>«كبر الخط»</b> · <b>«صغر الخط»</b> · <b>«حجم عادي»</b> · <b>«انسخ الكل»</b> · <b>«يوم إيه النهارده»</b>.</li>
+          <li><b>ترجمة وبحث ومواقع سريعة:</b> <b>«ترجم [كلامك]»</b> · <b>«دور على [كلمة]»</b> (داخل البرنامج) · <b>«ابحث في جوجل عن [كلمة]»</b> · <b>«افتح يوتيوب / واتساب / جيميل / جيت هاب»</b>.</li>
+          <li><b>تحويل وتغليف النص المحدّد:</b> <b>«بين قوسين»</b> · <b>«بين تنصيص»</b> · <b>«بين معقوفين»</b> · <b>«كله كابيتال»</b> · <b>«كله صغير»</b> · <b>«شيل المسافات»</b>.</li>
+          <li><b>التهجئة حرف بحرف:</b> قل <b>«حرف ألف»</b> أو <b>«حرف ميم»</b> (أو بالإنجليزي <span class="kbd">letter alpha</span> … <span class="kbd">zulu</span>) للأسماء الصعبة والإيميلات.</li>
+          <li><b>قراءة النص بصوت الجهاز:</b> قل <b>«اقرا ده»</b> أو اضغط زر <b>«اقرأ»</b> (بيعتمد على حزم الصوت المثبّتة في ويندوز).</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>١٠) التخصيص المتقدّم (من تبويب «إعدادات»)</h3>
+        <ul class="guide-list">
+          <li><b>قاموس كلماتك الخاصة:</b> اكتب الأسماء والمصطلحات الصعبة (سطر لكل كلمة أو بفاصلة) عشان يفهمها صح من أول مرة.</li>
+          <li><b>اختصارات نصية جاهزة ومتغيرات حيّة:</b> صيغة <span class="kbd">توقيعي = تحياتي، أحمد — {date}</span> — يدعم <span class="kbd">{date}</span> · <span class="kbd">{time}</span> · <span class="kbd">{datetime}</span> · <span class="kbd">{weekday}</span> · <span class="kbd">{year}</span> · <span class="kbd">{month}</span> · <span class="kbd">{day}</span> · <span class="kbd">{clipboard}</span>، وفي خطوات الأوامر يدعم <span class="kbd">sleep:0.2</span> للانتظار و<span class="kbd">note:نص</span> لحفظ ملاحظة.</li>
+          <li><b>تصحيح تلقائي للأخطاء المتكررة:</b> صيغة <span class="kbd">مملى = مُملي</span> — يصلّح الغلط تلقائي قبل الكتابة.</li>
+          <li><b>إضافة أوامر جديدة بسهولة (من غير كتابة ملفات):</b> من تبويب «إعدادات» استخدم نموذج <b>«إضافة أمر صوتي جديد بسهولة»</b> — اختار هتقول إيه، والبرنامج يعمل إيه (يكتب جملة / يفتح موقع / يفتح برنامج / اختصار كيبورد / يحفظ ملاحظة)، واشتغاله في كل البرامج أو برنامج واحد بس. وتقدر تحذف أي أمر بضغطة واحدة.</li>
+          <li><b>أوامرك الخاصة (عامّة أو مخصّصة لكل برنامج):</b>
+            <br><span class="kbd">افتح جوجل = url:https://google.com</span>
+            <br><span class="kbd">افتح المفكرة = app:notepad</span>
+            <br><span class="kbd">احفظ واقفل = @ctrl+s, @ctrl+w</span>
+            <br><span class="kbd">[chrome]</span> ثم <span class="kbd">احفظ الصفحة = @ctrl+s</span> (تشتغل جوه كروم بس!)
+          </li>
+          <li><b>ملفات الأوامر الخارجية المرنة (زي تالون بالظبط):</b> اضغط «فتح المجلد + مثال» في الإعدادات وحط أي ملف نصي بامتداد <span class="kbd">.mumli</span> أو <span class="kbd">.talon</span> داخل مجلد <span class="kbd">commands/</span> — وأي تعديل فيه بيشتغل <b>فورًا بدون إعادة تشغيل</b>!</li>
+          <li><b>مثال متقدّم بمتغير ملتقط <span class="kbd">{text}</span> وبدائل <span class="kbd">(افتح|شغل)</span> وقوائم <span class="kbd">.list</span>:</b>
+            <br><span class="kbd">sites.list</span> ← <span class="kbd">يوتيوب: https://youtube.com</span> ثم <span class="kbd">(افتح|شغل) {sites}: url:{sites}</span>
+            <br><span class="kbd">app: chrome</span> ثم <span class="kbd">---</span> ثم <span class="kbd">دور في يوتيوب عن {text}: url:https://www.youtube.com/results?search_query={text_url}</span>
+            <br>يدعم شروط <span class="kbd">app:</span> · <span class="kbd">title:</span> · <span class="kbd">mode:</span> · <span class="kbd">lang:</span> وبيعرض أي غلطة في الملف فورًا.
+          </li>
+          <li><b>الميكروفون · التشغيل التلقائي · النسخة الاحتياطية:</b> اختر المايك الخارجي، شغّل مُملي تلقائي مع ويندوز، واحفظ نسخة احتياطية لكل إعداداتك وقاموسك في ملف واحد.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card">
+        <h3>١١) سجل الإملاءات ونصائح لأفضل دقة وسرعة</h3>
+        <ul class="guide-list">
+          <li><b>سجل آخر ٢٠ إملاء:</b> موجود داخل تبويب «إملاء مباشر» مع بحث سريع وزرار نسخ وزرار تصدير، عشان مفيش كلام يضيع منك أبدًا.</li>
+          <li><b>لأسرع استجابة:</b> اختار وضع <b>«سرعة قصوى»</b> وتكلّم في مكان هادي واسكت ثُلث ثانية بين كل جملة والتانية.</li>
+          <li><b>لو عايز دقة أعلى في كلمات متكررة:</b> ضيفها في «قاموس كلماتك» و«التصحيح التلقائي».</li>
+          <li><b>لو البرنامج بيفتح ببطء أول مرة:</b> استبعد مجلد البرنامج من فحص برنامج الحماية في ويندوز، واستخدم زر <b>«فتح المجلد»</b> في الإعدادات للوصول السريع لملف السجل.</li>
+        </ul>
+      </div>
+
+      <div class="card guide-card" id="guide-dynamic-card" hidden>
+        <h3>١٢) ملخّص الأوامر الحي من المحرّك</h3>
+        <div id="cmd-guide-body" class="cmd-guide-body"></div>
+      </div>
+
+    </div>
+
+    <p class="hint center" id="guide-empty" hidden>لا توجد نتيجة مطابقة لبحثك — جرّب كلمة أقصر.</p>
 
   </section>
 

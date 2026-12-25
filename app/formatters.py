@@ -1,12 +1,14 @@
 """محوّلات صيغ الكود — بروح `core/formatters` من مستودع تالون.
 
-الكلمة الأولى تحديد الصيغة ثم يأتي النص: «camel get user id» →
-`getUserId`. التطبيق على **المقطع التالي** (بنافذة 3 ثوانٍ) لأن المحرّك
-قد يقطّع الجملة إلى أكثر من commit — والبادج على اللوحة يُظهر الصيغة
-المختارة قبل أن يُكتب شيء.
+يدعم وضعَين:
+1. **وضع الخطوتين** (مفيد مع التقطيع المباشر): «camel» ثم «get user id» → `getUserId`.
+2. **الوضع الفوري في جملة واحدة** (Talon inline): «snake get user id» → `get_user_id`،
+   «constant api base url» → `API_BASE_URL`، «دوت كيس app config json» → `app.config.json`.
 """
 
 from __future__ import annotations
+
+from typing import Callable
 
 from app.commands import normalize
 
@@ -28,27 +30,77 @@ def snake(s: str) -> str:
     return "_".join(w.lower() for w in _words(s))
 
 
+def constant(s: str) -> str:
+    return "_".join(w.upper() for w in _words(s))
+
+
 def kebab(s: str) -> str:
     return "-".join(w.lower() for w in _words(s))
+
+
+def dot_case(s: str) -> str:
+    return ".".join(w.lower() for w in _words(s))
+
+
+def slash_path(s: str) -> str:
+    return "/".join(w.lower() for w in _words(s))
+
+
+def smash(s: str) -> str:
+    return "".join(w.lower() for w in _words(s))
 
 
 def upper(s: str) -> str:
     return s.upper()
 
 
+def lower(s: str) -> str:
+    return s.lower()
+
+
 def title(s: str) -> str:
     return " ".join(w.capitalize() for w in _words(s))
 
 
-# الاسم → (الدالة، [صيغ النطق])
-FORMATTERS: dict[str, tuple] = {
-    "camelCase": (camel, ["camel", "camel case", "camelcase"]),
-    "PascalCase": (pascal, ["pascal", "pascal case", "pascalcase"]),
-    "snake_case": (snake, ["snake", "snake case", "snakecase"]),
-    "kebab-case": (kebab, ["kebab", "kebab case"]),
-    "UPPER": (upper, ["all caps", "uppercase", "caps lock"]),
-    "Title Case": (title, ["title case", "title"]),
+def quoted(s: str) -> str:
+    return f'"{s.strip()}"'
+
+
+def paren(s: str) -> str:
+    return f"({s.strip()})"
+
+
+# الاسم → (الدالة، [صيغ النطق إنجليزي + عربي])
+FORMATTERS: dict[str, tuple[Callable[[str], str], list[str]]] = {
+    "camelCase": (camel, ["camel", "camel case", "camelcase", "كامل كيس", "جمل"]),
+    "PascalCase": (pascal, ["pascal", "pascal case", "pascalcase", "باسكال"]),
+    "snake_case": (snake, ["snake", "snake case", "snakecase", "سنيك", "تعبان"]),
+    "CONSTANT_CASE": (
+        constant,
+        ["constant", "constant case", "upper snake", "screaming snake", "ثابت"],
+    ),
+    "kebab-case": (kebab, ["kebab", "kebab case", "كباب"]),
+    "dot.case": (dot_case, ["dot case", "dotted", "دوت كيس"]),
+    "slash/path": (slash_path, ["slash path", "path", "مسار"]),
+    "smash": (smash, ["smash", "no spaces", "ملزوق"]),
+    "UPPER": (upper, ["all caps", "uppercase", "caps lock", "كابيتال"]),
+    "lower": (lower, ["all lower", "lowercase", "حروف صغيرة"]),
+    "Title Case": (title, ["title case", "title", "عنوان"]),
+    '"string"': (quoted, ["string quote", "double quoted"]),
+    "(paren)": (paren, ["in parens", "wrap parens"]),
 }
+
+
+def _sorted_aliases() -> list[tuple[str, str, str]]:
+    """كل البدائل مرتّبة بالأطول أولًا (مُطبَّع، اسم الصيغة، الصيغة الأصلية)."""
+    items: list[tuple[str, str, str]] = []
+    for name, (_fn, aliases) in FORMATTERS.items():
+        for alias in aliases:
+            na = normalize(alias)
+            if na:
+                items.append((na, name, alias))
+    items.sort(key=lambda t: len(t[0]), reverse=True)
+    return items
 
 
 def match_fmt(heard: str) -> str | None:
@@ -56,10 +108,28 @@ def match_fmt(heard: str) -> str | None:
     buf = normalize(heard)
     if not buf:
         return None
-    for name, (_fn, aliases) in FORMATTERS.items():
-        for alias in aliases:
-            if buf == normalize(alias):
-                return name
+    for na, name, _alias in _sorted_aliases():
+        if buf == na:
+            return name
+    return None
+
+
+def match_inline_fmt(heard: str) -> tuple[str, str] | None:
+    """مطابقة فورية في جملة واحدة: `"snake get user id"` ← `("snake_case", "get_user_id")`."""
+    raw = (heard or "").strip()
+    norm = normalize(raw)
+    if not norm:
+        return None
+    raw_words = raw.split()
+    for na, name, _alias in _sorted_aliases():
+        if not norm.startswith(na + " "):
+            continue
+        pref_wc = len(na.split())
+        if len(raw_words) <= pref_wc:
+            continue
+        tail = " ".join(raw_words[pref_wc:]).strip(".,،؛;:!?؟")
+        if tail:
+            return name, apply(name, tail)
     return None
 
 

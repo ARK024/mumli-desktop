@@ -35,10 +35,28 @@ if (!window.pywebview) {
       copy_text: async () => true,
       save_text: async () => "/home/user/مُملي-نص.txt",
       save_srt: async () => "/home/user/مُملي-ترجمة.srt",
+      save_vtt: async () => "/home/user/مُملي-ترجمة.vtt",
+      test_beep: async () => true,
+      open_app_folder: async () => true,
       set_speed: async () => true,
       set_hotkey: async (k) => ({ ok: true, hotkey: k, label: k }),
       set_beep: async (v) => v,
       set_hotwords: async () => true,
+      set_snippets: async () => true,
+      set_user_commands: async () => true,
+      add_quick_command: async () => ({ ok: true, user_commands: "", entries: [] }),
+      remove_quick_command: async () => ({ ok: true, user_commands: "", entries: [] }),
+      set_autofix: async () => true,
+      set_autostart: async (v) => v,
+      speak: async () => true,
+      backup_settings: async () => "/home/user/mumli-backup.json",
+      restore_settings: async () => ({ ok: false, error: "" }),
+      open_commands_folder: async () => ({ ok: true, stats: { files: 1, rules: 0 } }),
+      reload_rules: async () => ({ files: 1, rules: 0 }),
+      set_mic: async () => true,
+      export_history: async () => "/home/user/history.txt",
+      get_history: async () => [],
+      clear_history: async () => true,
       live_start: async () => ({ active: true, committed: "", partial: "", seconds: 0 }),
       live_state: async () => ({ active: true, committed: "مرحبا بكم في برنامج مملي ", partial: "للكمبيوتر", seconds: 5, error: null }),
       live_stop: async () => ({ active: false, committed: "مرحبا بكم في برنامج مملي للكمبيوتر", partial: "", seconds: 0, error: null }),
@@ -199,6 +217,9 @@ function startPolling() {
       $("text").scrollTop = 0;
       const srtBtn = $("save-srt");
       if (srtBtn) srtBtn.hidden = !st.has_srt;
+      const vttBtn = $("save-vtt");
+      if (vttBtn) vttBtn.hidden = !st.has_srt;
+      updateStats("file-stats", st.text || "");
       if (!st.text) showError("error", "لم يُعثر على كلام في هذا الملف.");
     } else if (st.phase === "error") {
       clearInterval(pollTimer);
@@ -227,6 +248,13 @@ $("copy").onclick = async () => {
   flash($("copy"), ok ? "✓ تم النسخ" : "تعذّر النسخ");
 };
 
+$("speak-file").onclick = async () => {
+  const txt = $("text").value;
+  if (!txt) return;
+  const ok = await api().speak(txt);
+  flash($("speak-file"), ok ? "🗣 جارٍ" : "غير مدعوم");
+};
+
 $("save").onclick = async () => {
   const res = await api().save_text($("text").value);
   if (!res) return;
@@ -240,6 +268,23 @@ $("save-srt").onclick = async () => {
   if (res.startsWith("خطأ")) showError("error", res);
   else { showError("error", null); flash($("save-srt"), "✓ حُفظت"); }
 };
+
+$("save-vtt").onclick = async () => {
+  const res = await api().save_vtt();
+  if (!res) return;
+  if (res.startsWith("خطأ")) showError("error", res);
+  else { showError("error", null); flash($("save-vtt"), "✓ حُفظت"); }
+};
+
+function updateStats(elId, text) {
+  const el = $(elId);
+  if (!el) return;
+  const clean = (text || "").trim();
+  if (!clean) { el.hidden = true; return; }
+  const words = clean.split(/\s+/).filter(Boolean).length;
+  el.hidden = false;
+  el.textContent = `${words} كلمة · ${clean.length} حرف`;
+}
 
 /* =========================== الإملاء المباشر =========================== */
 /* نفس جلسة أيقونة الـ tray: زر واحد يبدأ/يوقف — وهذا التبويب مرآتها وتحكّمها.
@@ -279,14 +324,26 @@ function renderLive(st) {
   /* الهدف والعدّاد — يظهران سواء بدأنا من هنا أو من أيقونة الـ tray */
   const tgt = $("live-target");
   const tspan = tgt.querySelector(".t");
+  const prof = $("live-profile");
+  const cmdEl = $("live-cmd");
+  if (prof) {
+    prof.hidden = !active || !st.app_profile;
+    prof.textContent = st.app_profile || "";
+  }
+  if (cmdEl) {
+    cmdEl.hidden = !st.cmd;
+    cmdEl.textContent = st.cmd || "";
+  }
   if (active) {
-    let line = st.target_title
-      ? "يُكتب في: " + st.target_title
-      : "سيُكتب في أول تطبيق تركّز عليه";
+    let line = st.sleeping
+      ? "🌙 وضع النوم — قل «اصحى»"
+      : (st.target_title
+          ? "يُكتب في: " + st.target_title
+          : "سيُكتب في أول تطبيق تركّز عليه");
     if (st.typed) line += " · " + st.typed + " حرف";
     if (st.warn) line += " · ⚠ " + st.warn;
     tspan.textContent = " " + line;
-    tgt.classList.toggle("warn", !!st.warn);
+    tgt.classList.toggle("warn", !!st.warn || !!st.sleeping);
   } else {
     tspan.textContent = " نفس أيقونة الـ tray — يكتب في التطبيق المركّز";
     tgt.classList.remove("warn");
@@ -298,6 +355,7 @@ function renderLive(st) {
   lastCommitted = committed;
   $("live-partial").textContent = st.partial || "";
   $("live-placeholder").hidden = !!(committed || st.partial);
+  updateStats("live-stats", committed + (st.partial || ""));
   if (st.error) showError("live-error", st.error);
 }
 
@@ -317,6 +375,13 @@ $("live-copy").onclick = async () => {
   if (!txt) return;
   const ok = await api().copy_text(txt);
   flash($("live-copy"), ok ? "✓ تم النسخ" : "تعذّر النسخ");
+};
+
+$("live-speak").onclick = async () => {
+  const txt = $("live-committed").textContent + $("live-partial").textContent;
+  if (!txt) return;
+  const ok = await api().speak(txt);
+  flash($("live-speak"), ok ? "🗣" : "غير مدعوم");
 };
 
 $("live-clear").onclick = async () => {
@@ -349,68 +414,47 @@ whenReady(async () => {
     }
     if (typeof info.beep === "boolean") renderSettingsBeep(info.beep);
     if (typeof info.hotwords === "string") $("hotwords").value = info.hotwords;
+    if (typeof info.snippets === "string") $("snippets").value = info.snippets;
+    if (typeof info.user_commands === "string") {
+      $("user-commands").value = info.user_commands;
+      renderQuickCommands(info.user_commands);
+    }
+    if (typeof info.autofix === "string") $("autofix").value = info.autofix;
+    if (info.rules_stats) renderRulesStats(info.rules_stats);
+    if (typeof info.autostart === "boolean") renderSettingsAuto(info.autostart);
+    if (Array.isArray(info.microphones)) {
+      const sel = $("mic-select");
+      if (sel) {
+        sel.innerHTML = '<option value="">الافتراضي للنظام</option>';
+        info.microphones.forEach((m) => {
+          const o = document.createElement("option");
+          o.value = m;
+          o.textContent = m;
+          sel.appendChild(o);
+        });
+        sel.value = info.mic || "";
+      }
+    }
+    if (info.commands_help) renderGuide(info.commands_help);
     if (info.models_dir) $("set-models").textContent = info.models_dir;
+    refreshHistory();
   } catch {}
 });
 
 /* ============================== إعدادات ============================== */
 function renderSettingsMode(mode) {
-  function updateHotkeyHint(label) {
-  const el = $("hk-hint");
-  if (!el) return;
-  el.textContent = !label || label === "معطّل" ? "بلا اختصار" : label;
-}
-
-function renderSettingsBeep(on) {
-  const bOn = $("beep-on"), bOff = $("beep-off");
-  if (!bOn || !bOff) return;
-  bOn.classList.toggle("on", !!on); bOn.setAttribute("aria-checked", String(!!on));
-  bOff.classList.toggle("on", !on); bOff.setAttribute("aria-checked", String(!on));
-}
-
-$("hotkey").onchange = async () => {
-  try {
-    const res = await api().set_hotkey($("hotkey").value);
-    if (res && res.label) updateHotkeyHint(res.label);
-  } catch {}
-};
-
-$("beep-on").onclick = async () => {
-  try { renderSettingsBeep(await api().set_beep(true)); } catch {}
-};
-$("beep-off").onclick = async () => {
-  try { renderSettingsBeep(await api().set_beep(false)); } catch {}
-};
-
-$("save-hotwords").onclick = async () => {
-  try {
-    const ok = await api().set_hotwords($("hotwords").value);
-    if (ok) flash($("save-hotwords"), "✓ حُفظت");
-  } catch {}
-};
-
-function renderSettingsSpeed(speed) {
-  document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
-    const on = b.dataset.speed === speed;
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-checked", String(on));
-  });
-}
-
-document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {
-  b.onclick = async () => {
-    try {
-      const ok = await api().set_speed(b.dataset.speed);
-      if (ok) renderSettingsSpeed(b.dataset.speed);
-    } catch {}
-  };
-});
-
-document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
+  document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => {
     const on = b.dataset.mode === mode;
     b.classList.toggle("on", on);
     b.setAttribute("aria-checked", String(on));
   });
+}
+
+function renderSettingsAuto(on) {
+  const bOn = $("auto-on"), bOff = $("auto-off");
+  if (!bOn || !bOff) return;
+  bOn.classList.toggle("on", !!on); bOn.setAttribute("aria-checked", String(!!on));
+  bOff.classList.toggle("on", !on); bOff.setAttribute("aria-checked", String(!on));
 }
 
 function updateHotkeyHint(label) {
@@ -439,6 +483,15 @@ $("beep-on").onclick = async () => {
 $("beep-off").onclick = async () => {
   try { renderSettingsBeep(await api().set_beep(false)); } catch {}
 };
+$("beep-test").onclick = async () => {
+  try { await api().test_beep(); flash($("beep-test"), "♪"); } catch {}
+};
+$("open-folder").onclick = async () => {
+  try {
+    const ok = await api().open_app_folder();
+    if (ok) flash($("open-folder"), "✓ فُتح");
+  } catch {}
+};
 
 $("save-hotwords").onclick = async () => {
   try {
@@ -446,6 +499,318 @@ $("save-hotwords").onclick = async () => {
     if (ok) flash($("save-hotwords"), "✓ حُفظت");
   } catch {}
 };
+
+$("save-snippets").onclick = async () => {
+  try {
+    const ok = await api().set_snippets($("snippets").value);
+    if (ok) flash($("save-snippets"), "✓ حُفظت");
+  } catch {}
+};
+
+$("mic-select").onchange = async () => {
+  try { await api().set_mic($("mic-select").value); } catch {}
+};
+
+const _QC_SCOPE_LABELS = {
+  "": "كل البرامج",
+  chrome: "كروم",
+  word: "وورد",
+  notepad: "المفكرة",
+  code: "برمجة",
+};
+const _QC_PLACEHOLDERS = {
+  text: "اكتب الجملة اللي عايز البرنامج يكتبها…",
+  url: "مثال: youtube.com أو https://google.com",
+  app: "مثال: notepad أو calc أو المفكرة",
+  keys: "مثال: ctrl+s أو alt+f4",
+  note: "نص الملاحظة اللي هتتحفظ…",
+};
+
+function _parseQuickCmds(raw) {
+  const out = [];
+  let scope = "";
+  (raw || "").split(/\r?\n/).forEach((line, idx) => {
+    const st = line.trim();
+    if (!st || st.startsWith("#")) return;
+    if (st.startsWith("[") && st.endsWith("]")) {
+      scope = st.slice(1, -1).trim().toLowerCase();
+      return;
+    }
+    const sep = st.includes("=") ? "=" : (st.includes(":") ? ":" : "");
+    if (!sep) return;
+    const i = st.indexOf(sep);
+    const phrase = st.slice(0, i).trim();
+    const action = st.slice(i + 1).trim();
+    if (phrase && action) out.push({ line: idx, phrase, action, scope });
+  });
+  return out;
+}
+
+function renderQuickCommands(raw) {
+  const list = $("qc-list");
+  if (!list) return;
+  const text = typeof raw === "string" ? raw : ($("user-commands") ? $("user-commands").value : "");
+  const entries = _parseQuickCmds(text);
+  list.innerHTML = "";
+  if (!entries.length) {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent = "مفيش أوامر مضافة لسه — جرّب تضيف أول أمر فوق.";
+    list.appendChild(empty);
+    return;
+  }
+  entries.forEach((it) => {
+    const row = document.createElement("div");
+    row.className = "qc-item";
+    const main = document.createElement("div");
+    main.className = "qc-item-main";
+    const b = document.createElement("b");
+    b.textContent = it.phrase;
+    const arrow = document.createElement("span");
+    arrow.textContent = "←";
+    const act = document.createElement("span");
+    act.textContent = it.action;
+    act.dir = "ltr";
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = _QC_SCOPE_LABELS[it.scope] || it.scope || "كل البرامج";
+    main.append(b, arrow, act, badge);
+    const del = document.createElement("button");
+    del.className = "ghost qc-del";
+    del.textContent = "حذف";
+    del.onclick = async () => {
+      try {
+        const res = await api().remove_quick_command(Number(it.line));
+        if (res && res.ok) {
+          $("user-commands").value = res.user_commands || "";
+          renderQuickCommands(res.user_commands || "");
+        }
+      } catch {}
+    };
+    row.append(main, del);
+    list.appendChild(row);
+  });
+}
+
+if ($("qc-kind")) {
+  $("qc-kind").onchange = () => {
+    const v = $("qc-value");
+    if (v) v.placeholder = _QC_PLACEHOLDERS[$("qc-kind").value] || "";
+  };
+}
+
+if ($("qc-add-btn")) {
+  $("qc-add-btn").onclick = async () => {
+    const msg = $("qc-msg");
+    const phrase = ($("qc-phrase") && $("qc-phrase").value) || "";
+    const kind = ($("qc-kind") && $("qc-kind").value) || "text";
+    const val = ($("qc-value") && $("qc-value").value) || "";
+    const scope = ($("qc-scope") && $("qc-scope").value) || "";
+    try {
+      const res = await api().add_quick_command(phrase, kind, val, scope);
+      if (!res || !res.ok) {
+        if (msg) {
+          msg.hidden = false;
+          msg.textContent = (res && res.error) || "تعذّر إضافة الأمر.";
+        }
+        return;
+      }
+      $("user-commands").value = res.user_commands || "";
+      renderQuickCommands(res.user_commands || "");
+      if ($("qc-phrase")) $("qc-phrase").value = "";
+      if ($("qc-value")) $("qc-value").value = "";
+      if (msg) {
+        msg.hidden = false;
+        msg.textContent = "✓ تم إضافة الأمر وحفظه فورًا.";
+      }
+      flash($("qc-add-btn"), "✓ أُضيف");
+    } catch {}
+  };
+}
+
+$("save-user-commands").onclick = async () => {
+  try {
+    const ok = await api().set_user_commands($("user-commands").value);
+    if (ok) {
+      renderQuickCommands($("user-commands").value);
+      flash($("save-user-commands"), "✓ حُفظت");
+    }
+  } catch {}
+};
+
+$("save-autofix").onclick = async () => {
+  try {
+    const ok = await api().set_autofix($("autofix").value);
+    if (ok) flash($("save-autofix"), "✓ حُفظت");
+  } catch {}
+};
+
+$("auto-on").onclick = async () => {
+  try { renderSettingsAuto(await api().set_autostart(true)); } catch {}
+};
+$("auto-off").onclick = async () => {
+  try { renderSettingsAuto(await api().set_autostart(false)); } catch {}
+};
+
+function renderRulesStats(st) {
+  const el = $("rules-stats");
+  if (!el || !st) return;
+  let txt = `${st.files || 0} ملف · ${st.lists || 0} قائمة · ${st.rules || 0} قاعدة`;
+  if (st.errors) txt += ` · ⚠ ${st.errors} تنبيه`;
+  el.textContent = txt;
+  el.title = (st.error_details || []).join("\n");
+}
+
+$("open-rules-btn").onclick = async () => {
+  try {
+    const res = await api().open_commands_folder();
+    if (res && res.stats) renderRulesStats(res.stats);
+    flash($("open-rules-btn"), "✓ جاهز");
+  } catch {}
+};
+
+$("reload-rules-btn").onclick = async () => {
+  try {
+    const st = await api().reload_rules();
+    renderRulesStats(st);
+    flash($("reload-rules-btn"), "✓ حُمِّلت");
+  } catch {}
+};
+
+$("backup-btn").onclick = async () => {
+  try {
+    const res = await api().backup_settings();
+    if (res && !res.startsWith("خطأ")) flash($("backup-btn"), "✓ حُفظت");
+  } catch {}
+};
+
+$("restore-btn").onclick = async () => {
+  try {
+    const res = await api().restore_settings();
+    if (res && res.ok && res.info) {
+      const info = res.info;
+      if (info.lang) $("lang").value = info.lang;
+      if (info.speed) renderSettingsSpeed(info.speed);
+      if (info.mode) renderSettingsMode(info.mode);
+      if (info.hotkey) {
+        $("hotkey").value = info.hotkey;
+        updateHotkeyHint(info.hotkey_label || info.hotkey);
+      }
+      if (typeof info.beep === "boolean") renderSettingsBeep(info.beep);
+      if (typeof info.hotwords === "string") $("hotwords").value = info.hotwords;
+      if (typeof info.snippets === "string") $("snippets").value = info.snippets;
+      if (typeof info.user_commands === "string") {
+        $("user-commands").value = info.user_commands;
+        renderQuickCommands(info.user_commands);
+      }
+      if (typeof info.autofix === "string") $("autofix").value = info.autofix;
+      flash($("restore-btn"), "✓ استُرجعت");
+    }
+  } catch {}
+};
+
+function renderGuide(groups) {
+  const box = $("cmd-guide-body");
+  const card = $("guide-dynamic-card");
+  if (!box || !Array.isArray(groups)) return;
+  box.innerHTML = "";
+  groups.forEach((g) => {
+    const row = document.createElement("div");
+    row.className = "guide-row";
+    const title = document.createElement("b");
+    title.textContent = g.group || "";
+    const text = document.createElement("span");
+    text.textContent = g.items || "";
+    row.append(title, text);
+    box.appendChild(row);
+  });
+  if (card) card.hidden = groups.length === 0;
+}
+
+if ($("guide-search")) {
+  $("guide-search").oninput = () => {
+    const q = $("guide-search").value.trim().toLowerCase();
+    let shown = 0;
+    document.querySelectorAll("#guide-sections .guide-card").forEach((card) => {
+      if (card.id === "guide-dynamic-card" && !q) {
+        card.hidden = !($("cmd-guide-body") && $("cmd-guide-body").children.length);
+        return;
+      }
+      const match = !q || card.textContent.toLowerCase().includes(q);
+      card.hidden = !match;
+      if (match) shown += 1;
+    });
+    const empty = $("guide-empty");
+    if (empty) empty.hidden = shown > 0;
+  };
+}
+
+let _histCache = [];
+
+function _drawHistory() {
+  const box = $("hist-list");
+  if (!box) return;
+  const q = (($("hist-search") && $("hist-search").value) || "").trim().toLowerCase();
+  const items = q
+    ? _histCache.filter((it) => (it.text || "").toLowerCase().includes(q))
+    : _histCache;
+  box.innerHTML = "";
+  if (!items.length) {
+    const p = document.createElement("p");
+    p.className = "placeholder";
+    p.textContent = q ? "لا توجد نتائج مطابقة." : "سيظهر سجل آخر ما أمليته هنا لنسخه سريعًا.";
+    box.appendChild(p);
+    return;
+  }
+  items.forEach((it) => {
+    const row = document.createElement("div");
+    row.className = "hist-item";
+    const meta = document.createElement("span");
+    meta.className = "hist-time";
+    meta.textContent = it.time || "";
+    const txt = document.createElement("span");
+    txt.className = "hist-text";
+    txt.textContent = it.text || "";
+    const btn = document.createElement("button");
+    btn.className = "ghost";
+    btn.innerHTML = '<span class="t">نسخ</span>';
+    btn.onclick = async () => {
+      const ok = await api().copy_text(it.text || "");
+      flash(btn, ok ? "✓ تم" : "خطأ");
+    };
+    row.append(meta, txt, btn);
+    box.appendChild(row);
+  });
+}
+
+async function refreshHistory() {
+  try { _histCache = (await api().get_history()) || []; } catch { return; }
+  _drawHistory();
+}
+
+if ($("hist-search")) $("hist-search").oninput = _drawHistory;
+
+$("hist-export").onclick = async () => {
+  try {
+    const res = await api().export_history();
+    if (res && !res.startsWith("خطأ")) flash($("hist-export"), "✓ صُدّر");
+  } catch {}
+};
+
+$("hist-clear").onclick = async () => {
+  try {
+    await api().clear_history();
+    refreshHistory();
+  } catch {}
+};
+
+let prevActive = false;
+setInterval(() => {
+  const btn = $("mic");
+  const nowActive = !!btn && btn.classList.contains("recording");
+  if (prevActive && !nowActive) refreshHistory();
+  prevActive = nowActive;
+}, 600);
 
 function renderSettingsSpeed(speed) {
   document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {

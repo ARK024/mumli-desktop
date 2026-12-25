@@ -229,6 +229,12 @@ SYMBOLS: list[tuple[str, list[str], list[str]]] = [
     ("⌫ امسح آخر كلمة", ["امسح آخر كلمة", "احذف آخر كلمة", "امسح كلمة", "احذف كلمة"],
      ["@ctrl+backspace"]),
     ("⌫ امسح حرف", ["امسح حرف", "احذف حرف"], ["@backspace"]),
+    ("⌫ امسح", ["امسح"], ["@backspace"]),
+    ("⌫ امسح السطر", ["امسح السطر", "احذف السطر"], ["@home", "@shift+end", "@backspace"]),
+    ("⬚ تحديد الكل", ["تحديد الكل", "حدد الكل"], ["@ctrl+a"]),
+    ("⧉ نسخ", ["انسخ"], ["@ctrl+c"]),
+    ("📥 لصق", ["الصق"], ["@ctrl+v"]),
+    ("✂ قطع", ["قص"], ["@ctrl+x"]),
     ("⏎ سطر جديد", ["سطر جديد", "انتر", "إنتر"], ["@enter"]),
     ("␣ مسافة", ["مسافة"], [" "]),
 ]
@@ -237,12 +243,42 @@ SYMBOLS: list[tuple[str, list[str], list[str]]] = [
 # (الاسم المعروض, الصيغ, النوع, القيمة) — النوع: mode / lang / stop.
 # في الإملاء والكود: مطابقة تامة؛ في وضع الأوامر: تتابع كالجدول العادي.
 META: list[tuple[str, list[str], str, str]] = [
-    ("🎛️ وضع الأوامر", ["وضع الأوامر", "أوامر"], "mode", "command"),
-    ("✍️ وضع الإملاء", ["وضع الإملاء", "إملاء"], "mode", "dictate"),
-    ("⌨️ وضع الكود", ["وضع الكود", "كود"], "mode", "code"),
-    ("🌐 العربية", ["العربية", "عربي"], "lang", "ar"),
-    ("🌐 الإنجليزية", ["الإنجليزية", "إنجليزي"], "lang", "en"),
-    ("⏹️ إيقاف", ["إيقاف", "وقف الإملاء", "إيقاف الإملاء"], "stop", ""),
+    (
+        "🎛️ وضع الأوامر",
+        ["وضع الأوامر", "أوامر", "command mode", "commands mode"],
+        "mode",
+        "command",
+    ),
+    (
+        "✍️ وضع الإملاء",
+        ["وضع الإملاء", "إملاء", "dictate mode", "dictation mode"],
+        "mode",
+        "dictate",
+    ),
+    (
+        "⌨️ وضع الكود",
+        ["وضع الكود", "كود", "code mode"],
+        "mode",
+        "code",
+    ),
+    (
+        "🌐 العربية",
+        ["العربية", "عربي", "حول عربي", "switch to arabic", "arabic"],
+        "lang",
+        "ar",
+    ),
+    (
+        "🌐 الإنجليزية",
+        ["الإنجليزية", "إنجليزي", "حول إنجليزي", "switch to english", "english"],
+        "lang",
+        "en",
+    ),
+    (
+        "⏹️ إيقاف",
+        ["إيقاف", "وقف الإملاء", "إيقاف الإملاء", "stop dictation", "stop listening"],
+        "stop",
+        "",
+    ),
 ]
 
 
@@ -289,11 +325,11 @@ def match(heard: str, mode: str = "command") -> tuple[str, list[str]] | None:
 
 
 def match_symbol(heard: str) -> tuple[str, list[str]] | None:
-    """رموز وضع الإملاء — **مطابقة تامة فقط** على المقطع كله.
+    """رموز وأوامر تعديل وضع الإملاء — تامة للمفردة، وتسامح حرف واحد للطويلة.
 
-    لا تتابع ولا مطابقة قريبة: الجملة «المبلغ يساوي مئة» لا تطابق «يساوي»،
-    فلا يُسرق نص من النثر. التفرقة الأخيرة (رمز أم كلمة حرفة) تفعلها نافذة
-    الإلغاء في `Api._dictate_write`.
+    الكلمة الواحدة («يساوي») تُطابَق **تامة فقط** حتى لا تُسرق من النثر.
+    أما الأوامر متعددة الكلمات الطويلة («امسح آخر كلمة» ≥ 8 حروف) فتسمح
+    بتباعد حرف واحد («انسح آخر كلمة») لتعويض أخطاء النطق الطفيفة.
     """
     buf = normalize(heard)
     if not buf:
@@ -302,6 +338,19 @@ def match_symbol(heard: str) -> tuple[str, list[str]] | None:
         for alias in aliases:
             if buf == normalize(alias):
                 return label, actions
+    # تسامح حرف واحد للأوامر متعددة الكلمات فقط
+    if len(buf.split()) >= 2 and len(buf) >= 8:
+        best: tuple[int, str, list[str]] | None = None
+        for label, aliases, actions in SYMBOLS:
+            for alias in aliases:
+                na = normalize(alias)
+                if len(na.split()) < 2 or len(na) < 8 or abs(len(buf) - len(na)) > 1:
+                    continue
+                d = _distance(buf, na)
+                if d == 1 and (best is None or d < best[0]):
+                    best = (d, label, actions)
+        if best is not None:
+            return best[1], best[2]
     return None
 
 
