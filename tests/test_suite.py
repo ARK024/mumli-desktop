@@ -560,6 +560,17 @@ def test_office_and_libreoffice_profiles() -> None:
     assert user_commands.match_app_command("ابدأ العرض", "Slides - LibreOffice Impress")[2] == [
         "@f5"
     ]
+    assert user_commands.match_app_command("نسق الكود", "main.py - Visual Studio Code")[2] == [
+        "@shift+alt+f"
+    ]
+    assert user_commands.match_app_command("نقطة توقف", "app.py - Cursor")[2] == ["@f9"]
+    assert user_commands.match_app_command("اذهب للتعريف", "main.py - Visual Studio Code")[2] == [
+        "@f12"
+    ]
+    assert user_commands.match_app_command("احفظ الكل", "main.py - Visual Studio Code")[2] == [
+        "@ctrl+k",
+        "@s",
+    ]
 
     # التأكد أن كل مفتاح في كل حزمة برامج موجود فعليًا داخل sendinput.VK
     for pname, _kws, cmds in user_commands.APP_PROFILES:
