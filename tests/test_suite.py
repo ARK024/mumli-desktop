@@ -535,6 +535,46 @@ def test_asr_accuracy_helpers() -> None:
             os.environ.pop("MUMLI_LANGS", None)
 
 
+def test_office_and_libreoffice_profiles() -> None:
+    from app import sendinput
+
+    # ترتيب الكشف: Calc و Impress قبل LibreOffice العام، ولا يخطئ في Windows Calculator
+    assert user_commands.detect_profile("Untitled 1 - LibreOffice Calc")[0] == "جداول"
+    assert user_commands.detect_profile("Book1.xlsx - Excel")[0] == "جداول"
+    assert user_commands.detect_profile("Untitled 1 - LibreOffice Impress")[0] == "عروض"
+    assert user_commands.detect_profile("Deck.pptx - PowerPoint")[0] == "عروض"
+    assert user_commands.detect_profile("Untitled 1 - LibreOffice Writer")[0] == "مستندات"
+    assert user_commands.detect_profile("Document1 - Word")[0] == "مستندات"
+    assert user_commands.detect_profile("Calculator") is None
+
+    # مطابقة أوامر حقيقية في كل حزمة
+    assert user_commands.match_app_command("عنوان رئيسي", "Document1 - Word")[2] == [
+        "@ctrl+alt+1"
+    ]
+    assert user_commands.match_app_command("قائمة نقطية", "Report - LibreOffice Writer")[2] == [
+        "@ctrl+shift+l"
+    ]
+    assert user_commands.match_app_command("عدل الخلية", "Sheet1 - Excel")[2] == ["@f2"]
+    assert user_commands.match_app_command("جمع تلقائي", "Data - LibreOffice Calc")[2] == ["@alt+="]
+    assert user_commands.match_app_command("شريحة جديدة", "Talk - PowerPoint")[2] == ["@ctrl+m"]
+    assert user_commands.match_app_command("ابدأ العرض", "Slides - LibreOffice Impress")[2] == [
+        "@f5"
+    ]
+
+    # التأكد أن كل مفتاح في كل حزمة برامج موجود فعليًا داخل sendinput.VK
+    for pname, _kws, cmds in user_commands.APP_PROFILES:
+        for label, _aliases, actions in cmds:
+            for act in actions:
+                if act.startswith("@"):
+                    for k in act[1:].split("+"):
+                        assert k.lower() in sendinput.VK, (
+                            f"مفتاح غير معروف {k!r} في {pname}/{label}"
+                        )
+    # التأكد أيضًا من أرقام التبويبات (ctrl+1..9)
+    for d in "123456789":
+        assert d in sendinput.VK
+
+
 def main() -> None:
     tests = [
         test_grammar,
@@ -549,6 +589,7 @@ def main() -> None:
         test_dispatchers_and_notes,
         test_quick_command_builder_and_backup,
         test_asr_accuracy_helpers,
+        test_office_and_libreoffice_profiles,
     ]
     for fn in tests:
         fn()

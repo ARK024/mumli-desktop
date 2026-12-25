@@ -199,7 +199,7 @@ VK: dict[str, int] = {
     "backspace": 0x08, "enter": 0x0D, "tab": 0x09, "esc": 0x1B,
     "space": 0x20, "delete": 0x2E, "home": 0x24, "end": 0x23,
     "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
-    "pgup": 0x21, "pgdn": 0x22, "f5": 0x74, "f6": 0x75,
+    "pgup": 0x21, "pgdn": 0x22,
     "ctrl": VK_CONTROL, "alt": 0x12, "shift": 0x10, "win": 0x5B,
     "volup": 0xAF, "voldown": 0xAE, "volmute": 0xAD,
     "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1,
@@ -207,9 +207,13 @@ VK: dict[str, int] = {
     "a": 0x41, "c": 0x43, "t": 0x54, "v": VK_V, "w": 0x57,
     "x": 0x58, "y": 0x59, "z": 0x5A, "r": 0x52, "s": 0x53,
 }
-# بقية الحروف اللاتينية + رموز تخطيط US (لأوامر وضع الكود)
+# بقية الحروف اللاتينية والأرقام ومفاتيح F1–F12 ورموز تخطيط US
 for _ch in "abcdefghijklmnopqrstuvwxyz":
     VK.setdefault(_ch, ord(_ch.upper()))
+for _d in "0123456789":
+    VK.setdefault(_d, ord(_d))
+for _n in range(1, 13):
+    VK.setdefault(f"f{_n}", 0x6F + _n)
 VK.update({"/": 0xBF, ";": 0xBA, "=": 0xBB, ",": 0xBC, ".": 0xBE,
            "-": 0xBD, "'": 0xDE, "`": 0xC0, "\\": 0xDC, "[": 0xDB, "]": 0xDD})
 
