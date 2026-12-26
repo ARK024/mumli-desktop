@@ -362,7 +362,12 @@ class LiveDictation:
         # إذا كان توفير الطاقة مفعّلًا في ويندوز، نتحوّل تلقائيًا للسرعة القصوى
         if system_actions.is_power_saver():
             return 2
-        return default_low_cpu(self._speed)
+        val = default_low_cpu(self._speed)
+        # حماية للأجهزة الضعيفة (≤ 2 نواة): وضع `low_cpu=0` سبّب تأخيرًا 5–10 ث
+        # في سجل ويندوز الحقيقي؛ نرفعه لـ 1 تلقائيًا مع بقاء الدقة العالية بنهاية الجملة.
+        if val == 0 and (os.cpu_count() or 1) <= 2:
+            return 1
+        return val
 
     # ------------------------------ التحكم ----------------------------- #
     def _prepare(self, lang: str) -> None:
@@ -1212,6 +1217,7 @@ class Api:
         self._fg = target
         self._typed = 0
         self._typed_text = ""
+        self._sleeping = False  # كل جلسة جديدة تبدأ صاحية وجاهزة للكتابة
         self._spacer.reset()
         self._focus_warned = False
         self._discard_writes = False
@@ -1260,11 +1266,12 @@ class Api:
             target=self._writer_loop, daemon=True, name="mumli-writer"
         )
         self._writer_thread.start()
-        from app.asr import default_beam
+        from app.asr import effective_beam
 
+        eff_beam = effective_beam(hotwords=self._hotwords or None, prefer_quality=True)
         print(
             f"[vk] بدء الإملاء المتواصل ✓ "
-            f"(beam={default_beam()} low_cpu={self.live._effective_low_cpu()} "
+            f"(beam={eff_beam} low_cpu={self.live._effective_low_cpu()} "
             f"speed={self._speed})",
             flush=True,
         )
@@ -1421,8 +1428,23 @@ class Api:
             fg = focus.get_foreground()
             dest = fg
             if not fg or focus.is_own(fg, OWN_TITLES):
+                # إن أغلق المستخدم البرنامج الهدف، نصفّره حتى لا يُحبس أمر «إيقاف» أو «نام»
+                if self._fg and not focus.exists(self._fg):
+                    print(f"[vk] الهدف {self._fg!r} أُغلق — تحرير الهدف", flush=True)
+                    self._fg = None
                 dest = self._fg
                 if not dest:
+                    # أوامر النظام والنوم/الاستيقاظ تعمل فورًا حتى بلا نافذة كتابة
+                    from app import commands as _cmds
+
+                    if self._handle_sleep_wake(text):
+                        return
+                    meta = _cmds.match_meta(text, mode=self._mode)
+                    if meta is not None:
+                        label, kind, value = meta
+                        print(f"[cmd] أمر نظام (بلا هدف): {label} ← {text!r}", flush=True)
+                        self._arm_pending(f"🔊 {label}", lambda: self._run_meta(kind, value))
+                        return
                     if allow_defer:
                         self._deferred.append((time.time(), text))
                         print("[vk] لا هدف الآن — أُجّل النص:", text[:40], flush=True)
@@ -1431,6 +1453,19 @@ class Api:
                     return
                 if fg != dest:
                     if not focus.restore(dest):
+                        if not focus.exists(dest):
+                            self._fg = None
+                            from app import commands as _cmds
+
+                            if self._handle_sleep_wake(text):
+                                return
+                            meta = _cmds.match_meta(text, mode=self._mode)
+                            if meta is not None:
+                                label, kind, value = meta
+                                self._arm_pending(
+                                    f"🔊 {label}", lambda: self._run_meta(kind, value)
+                                )
+                            return
                         if not self._focus_warned:
                             self._focus_warned = True
                             print(f"[vk] تعذّر إعادة التركيز إلى {dest!r}", flush=True)

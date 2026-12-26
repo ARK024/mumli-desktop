@@ -277,7 +277,10 @@ META: list[tuple[str, list[str], str, str]] = [
     ),
     (
         "⏹️ إيقاف",
-        ["إيقاف", "وقف الإملاء", "إيقاف الإملاء", "stop dictation", "stop listening"],
+        [
+            "إيقاف", "إيكاف", "وقف الإملاء", "إيقاف الإملاء",
+            "stop dictation", "stop listening",
+        ],
         "stop",
         "",
     ),

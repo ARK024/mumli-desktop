@@ -99,6 +99,18 @@ def get_foreground() -> Any:
     return None
 
 
+def exists(handle: Any) -> bool:
+    """هل ما زالت النافذة موجودة (لم يغلقها المستخدم)؟"""
+    if not handle:
+        return False
+    if _is_win:
+        try:
+            return bool(_user32().IsWindow(handle))
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
 def get_title(handle: Any) -> str:
     """عنوان النافئة — لتمييز نوافئنا عن نوافئ المستخدم."""
     if not handle:

@@ -123,6 +123,7 @@ def test_commands_and_meta() -> None:
     assert commands.match_symbol("المبلغ يساوي مئة") is None
     assert commands.match_meta("arabic", "code")[1:3] == ("lang", "ar")
     assert commands.match_meta("إنجليزي", "dictate")[1:3] == ("lang", "en")
+    assert commands.match_meta("إيكاف", "dictate")[1:3] == ("stop", "")
     assert commands.match_meta("I speak arabic", "dictate") is None
 
 
@@ -570,6 +571,10 @@ def test_office_and_libreoffice_profiles() -> None:
     assert user_commands.match_app_command("احفظ الكل", "main.py - Visual Studio Code")[2] == [
         "@ctrl+k",
         "@s",
+    ]
+    assert user_commands.match_app_command("محاذاة للمنتصف", "Document1 - Word")[2] == ["@ctrl+e"]
+    assert user_commands.match_app_command("محاذا للمنتصف", "Report - LibreOffice Writer")[2] == [
+        "@ctrl+e"
     ]
 
     # التأكد أن كل مفتاح في كل حزمة برامج موجود فعليًا داخل sendinput.VK
