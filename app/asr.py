@@ -24,6 +24,7 @@ import numpy as np
 SAMPLE_RATE = 16000
 
 _LIB_FILENAMES = {
+    "windows": "tinyasr.dll",
     "win32": "tinyasr.dll",
     "darwin": "libtinyasr.dylib",
     "linux": "libtinyasr.so",
