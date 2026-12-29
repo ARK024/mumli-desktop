@@ -1,0 +1,1364 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index ea48d12..ff4e64e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,7 +11,7 @@ include = ["src/**", "include/**", "Cargo.toml", "README.md", "LICENSE"]
+ readme = "README.md"
+ 
+ [lib]
+-crate-type = ["rlib", "staticlib"]
++crate-type = ["rlib", "staticlib", "cdylib"]
+ 
+ [features]
+ default = ["std"]
+@@ -22,6 +22,6 @@ c-api = []
+ 
+ [profile.release]
+ opt-level = 3
+-lto = "thin"
++lto = "fat"
+ codegen-units = 1
+ panic = "abort"
+diff --git a/src/context.rs b/src/context.rs
+index b207410..5159b17 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -17,7 +17,7 @@ use alloc::vec::Vec;
+ pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
+ 
+ /// Maximum number of extracted phrases kept in a context graph.
+-const MAX_PHRASES: usize = 32;
++const MAX_PHRASES: usize = 128;
+ 
+ #[derive(Clone, Debug)]
+ struct Node {
+diff --git a/src/ffi.rs b/src/ffi.rs
+index ccb2ec4..3fc5802 100644
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -422,7 +422,7 @@ pub unsafe extern "C" fn tinyasr_lang(m: *const Models, i: u32) -> *const c_char
+ 
+ /// A live session. `langs`: the languages to recognize in, comma-separated ("en,ru"; null or "": all). One fixes the
+ /// language; with several the recognizer picks among them, starting from `start_lang` (may be null). `clock`: a monotonic clock in seconds, or null (re-decode time is then estimated).
+-/// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy). `low_cpu`: non-zero to save CPU on low/mid-range devices.
++/// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy). `low_cpu`: 0 = normal, 1 = save CPU, 2 = ultra-fast (single pass at pauses).
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn tinyasr_session_new(
+     m: *const Models,
+@@ -441,6 +441,7 @@ pub unsafe extern "C" fn tinyasr_session_new(
+         opt.beam = beam as usize;
+     }
+     opt.low_cpu = low_cpu != 0;
++    opt.ultra_fast = low_cpu >= 2;
+     // SAFETY: null or NUL-terminated strings.
+     opt.start_lang = unsafe { text(start_lang) }.into();
+     if let Some(c) = clock {
+diff --git a/src/kernels.rs b/src/kernels.rs
+index 3d3684f..7b584f5 100644
+--- a/src/kernels.rs
++++ b/src/kernels.rs
+@@ -644,40 +644,52 @@ fn swoosh_affine4(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
+     }
+ }
+ 
+-/// `swoosh` (model.rs) on NEON / WASM SIMD128: softplus(v - shift) - 0.08 v - c. x.len() a multiple of 4.
+-#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
++/// `swoosh` (model.rs) on NEON / x86-64 / WASM SIMD128: softplus(v - shift) - 0.08 v - c. x.len() a multiple of 4.
++#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+ pub fn swoosh4(x: &mut [f32], shift: f32, c: f32) {
+     assert!(x.len() % 4 == 0);
+     #[cfg(target_arch = "aarch64")]
+     swoosh_affine4(x, 1.0, 1.0, shift, c);
++    #[cfg(target_arch = "x86_64")]
++    x86_act::swoosh_affine(x, 1.0, 1.0, shift, c);
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     wasm::swoosh_affine4(x, 1.0, 1.0, shift, c);
+ }
+ 
+-/// `swash` (zapformer.rs) on NEON / WASM SIMD128: 0.25 * softplus(4*v - 1.0) - 0.08*v - 0.07831542.
+-#[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
++/// `swash` (zapformer.rs) on NEON / x86-64 / WASM SIMD128: 0.25 * softplus(4*v - 1.0) - 0.08*v - 0.07831542.
++#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+ pub fn swash4(x: &mut [f32]) {
+     assert!(x.len() % 4 == 0);
+     #[cfg(target_arch = "aarch64")]
+     swoosh_affine4(x, 0.25, 4.0, 1.0, 0.078_315_42);
++    #[cfg(target_arch = "x86_64")]
++    x86_act::swoosh_affine(x, 0.25, 4.0, 1.0, 0.078_315_42);
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     wasm::swoosh_affine4(x, 0.25, 4.0, 1.0, 0.078_315_42);
+ }
+ 
+-/// `silu` (zapformer.rs) on WASM SIMD128: v / (1 + exp(-v)).
+-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++/// `silu` (zapformer.rs) on x86-64 / WASM SIMD128: v / (1 + exp(-v)).
++#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+ pub fn silu4(x: &mut [f32]) {
+     assert!(x.len() % 4 == 0);
++    #[cfg(target_arch = "x86_64")]
++    x86_act::logistic(x, true);
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     wasm::logistic4(x, true);
+ }
+ 
+-/// `sigmoid` in place, vectorized on aarch64 NEON and WASM SIMD128: 1 / (1 + exp(-v)).
++/// `sigmoid` in place, vectorized on aarch64 NEON, x86-64 (SSE2/AVX2), and WASM SIMD128: 1 / (1 + exp(-v)).
+ pub fn sigmoid_inplace(x: &mut [f32]) {
+     #[cfg(target_arch = "aarch64")]
+     {
+         logistic_neon(x, false);
+         return;
+     }
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_act::logistic(x, false);
++        return;
++    }
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     {
+         let n4 = x.len() / 4 * 4;
+@@ -687,7 +699,7 @@ pub fn sigmoid_inplace(x: &mut [f32]) {
+         }
+         return;
+     }
+-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
++    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+     for v in x.iter_mut() {
+         *v = sigmoid(*v);
+     }
+@@ -942,12 +954,17 @@ pub fn softmax_inplace(x: &mut [f32]) {
+         }
+         return;
+     }
++    #[cfg(target_arch = "x86_64")]
++    {
++        x86_act::softmax(x);
++        return;
++    }
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     {
+         wasm::softmax_inplace(x);
+         return;
+     }
+-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
++    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+     {
+         let mut m = [f32::MIN; 8];
+         for c in x.chunks(8) {
+@@ -1127,9 +1144,11 @@ pub fn sum_sq(x: &[f32]) -> f32 {
+         }
+         return sum;
+     }
++    #[cfg(target_arch = "x86_64")]
++    return x86_act::sum_sq(x);
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     return wasm::sum_sq(x);
+-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
++    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+     {
+         let mut s = [0.0f32; 8];
+         for c in x.chunks(8) {
+@@ -1178,9 +1197,11 @@ pub fn sum_diff_sq(x: &[f32], b: &[f32]) -> f32 {
+         }
+         return sum;
+     }
++    #[cfg(target_arch = "x86_64")]
++    return x86_act::sum_diff_sq(x, b);
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     return wasm::sum_diff_sq(x, b);
+-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
++    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+     {
+         let mut s = [0.0f32; 8];
+         for (xc, bc) in x.chunks(8).zip(b.chunks(8)) {
+@@ -1460,8 +1481,8 @@ pub fn path() -> Path {
+     return Path::Neon;
+     #[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")), all(target_arch = "wasm32", target_feature = "simd128"))))]
+     {
+-        // the integer arithmetic of the ARM kernels: x86-64 with AVX by default (its own kernels, the same results),
+-        // TINYASR_INT8=scalar (portable); TINYASR_INT8=0 or no AVX: f32
++        // the integer arithmetic of the ARM kernels: x86-64 uses its own SIMD kernels (AVX-512 VNNI / AVX-VNNI /
++        // AVX2 / AVX / SSSE3 / pure SSE2 — the exact same bits as `tile_scalar`); TINYASR_INT8=scalar (portable) or 0 (f32)
+         #[cfg(feature = "std")]
+         {
+             static P: std::sync::OnceLock<Path> = std::sync::OnceLock::new();
+@@ -1469,17 +1490,18 @@ pub fn path() -> Path {
+                 Ok("0") => Path::F32,
+                 Ok("scalar") => Path::Scalar,
+                 #[cfg(target_arch = "x86_64")]
+-                _ if x86() >= X86::Avx => Path::X86,
++                _ => Path::X86,
++                #[cfg(not(target_arch = "x86_64"))]
+                 Ok("1") => Path::Scalar,
++                #[cfg(not(target_arch = "x86_64"))]
+                 _ => Path::F32,
+             })
+         }
+         #[cfg(not(feature = "std"))]
+         {
+             #[cfg(target_arch = "x86_64")]
+-            if x86() >= X86::Avx {
+-                return Path::X86;
+-            }
++            return Path::X86;
++            #[cfg(not(target_arch = "x86_64"))]
+             Path::F32
+         }
+     }
+@@ -4491,6 +4513,10 @@ impl ActX {
+ #[cfg(target_arch = "x86_64")]
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum IntX86 {
++    /// Pure SSE2 (every x86-64 CPU): `pmaddwd` on xmm (no SSSE3 needed).
++    Sse2,
++    /// SSSE3 (Intel Core 2+, AMD Bobcat/Bulldozer+): `pmaddubsw` + `pmaddwd` on xmm.
++    Ssse3,
+     /// AVX without AVX2 (Sandy Bridge, Ivy Bridge, Bulldozer): `vpmaddubsw` + `vpmaddwd` on xmm.
+     Avx,
+     /// AVX2: `vpmaddubsw` (unsigned weight x signed activation pairs into int16) + `vpmaddwd`.
+@@ -4510,14 +4536,27 @@ pub fn int_x86() -> IntX86 {
+             use std::arch::is_x86_feature_detected as has;
+             let lvl = x86();
+             let forced = std::env::var("TINYASR_INT_X86");
++            if let Ok(f) = forced.as_deref() {
++                match f {
++                    "sse2" => return IntX86::Sse2,
++                    "ssse3" if has!("ssse3") => return IntX86::Ssse3,
++                    "avx" if lvl >= X86::Avx => return IntX86::Avx,
++                    "avx2" if lvl >= X86::Avx2 => return IntX86::Avx2,
++                    _ => {}
++                }
++            }
+             if lvl >= X86::Avx512 && has!("avx512vnni") && forced.as_deref().is_err() {
+                 IntX86::Avx512Vnni
+             } else if lvl >= X86::Avx2 && has!("avxvnni") && forced.as_deref() != Ok("avx2") {
+                 IntX86::AvxVnni
+             } else if lvl >= X86::Avx2 {
+                 IntX86::Avx2
+-            } else {
++            } else if lvl >= X86::Avx {
+                 IntX86::Avx
++            } else if has!("ssse3") {
++                IntX86::Ssse3
++            } else {
++                IntX86::Sse2
+             }
+         })
+     }
+@@ -4528,8 +4567,12 @@ pub fn int_x86() -> IntX86 {
+         IntX86::AvxVnni
+     } else if cfg!(all(target_feature = "avx2", target_feature = "fma")) {
+         IntX86::Avx2
+-    } else {
++    } else if cfg!(target_feature = "avx") {
+         IntX86::Avx
++    } else if cfg!(target_feature = "ssse3") {
++        IntX86::Ssse3
++    } else {
++        IntX86::Sse2
+     }
+ }
+ 
+@@ -5275,6 +5318,96 @@ mod x86 {
+         }
+     }
+ 
++    /// Pure SSE2 version of `pair128`: computes two 4-lane `i32` partial sums (one per output of the pair)
++    /// over blocks `b0..b1` using only SSE2 (`pmaddwd` + `unpacklo/hi_epi8`). Bit-exact with `pair128` / `tile_scalar`.
++    #[inline(always)]
++    unsafe fn pair128_sse2<const R: usize, const INT4: bool>(aq: *const i8, k: usize, wq: *const u8, b0: usize, b1: usize) -> [[__m128i; 2]; R] {
++        let ks = if INT4 { 16 } else { 8 };
++        // SAFETY: same bounds as `pair128`; pure SSE2 intrinsics only.
++        unsafe {
++            let (zero, m0f, m88) = (_mm_setzero_si128(), _mm_set1_epi8(0x0f), _mm_set1_epi8(0x88u8 as i8));
++            let a8_16 = |r: usize, kk: usize| {
++                let v = _mm_loadl_epi64(aq.add(r * k + kk) as *const _);
++                _mm_unpacklo_epi8(v, _mm_cmpgt_epi8(zero, v))
++            };
++            let mut acc = [[_mm_setzero_si128(); 2]; R];
++            for b in b0..b1 {
++                if INT4 {
++                    let v = _mm_xor_si128(_mm_loadu_si128(wq.add(b * 64) as *const _), m88);
++                    let (lo, hi) = (_mm_and_si128(v, m0f), _mm_and_si128(_mm_srli_epi16::<4>(v), m0f));
++                    let (lo0, lo1) = (_mm_unpacklo_epi8(lo, zero), _mm_unpackhi_epi8(lo, zero));
++                    let (hi0, hi1) = (_mm_unpacklo_epi8(hi, zero), _mm_unpackhi_epi8(hi, zero));
++                    for r in 0..R {
++                        let a0 = a8_16(r, b * ks);
++                        let a1 = a8_16(r, b * ks + 8);
++                        acc[r][0] = _mm_add_epi32(acc[r][0], _mm_add_epi32(_mm_madd_epi16(lo0, a0), _mm_madd_epi16(hi0, a1)));
++                        acc[r][1] = _mm_add_epi32(acc[r][1], _mm_add_epi32(_mm_madd_epi16(lo1, a0), _mm_madd_epi16(hi1, a1)));
++                    }
++                } else {
++                    let v = _mm_loadu_si128(wq.add(b * 64) as *const _);
++                    let sgn = _mm_cmpgt_epi8(zero, v);
++                    let (w0, w1) = (_mm_unpacklo_epi8(v, sgn), _mm_unpackhi_epi8(v, sgn));
++                    for r in 0..R {
++                        let a0 = a8_16(r, b * ks);
++                        acc[r][0] = _mm_add_epi32(acc[r][0], _mm_madd_epi16(w0, a0));
++                        acc[r][1] = _mm_add_epi32(acc[r][1], _mm_madd_epi16(w1, a0));
++                    }
++                }
++            }
++            acc
++        }
++    }
++
++    /// Reduces four 4-lane `i32` partial sums `[v0, v1, v2, v3]` into one vector containing their horizontal sums
++    /// `[sum(v0), sum(v1), sum(v2), sum(v3)]` using pure SSE2 (no scalar extraction stalls).
++    #[inline(always)]
++    unsafe fn hsum4x4_i32_sse2(v0: __m128i, v1: __m128i, v2: __m128i, v3: __m128i) -> __m128i {
++        unsafe {
++            let t0 = _mm_unpacklo_epi32(v0, v1);
++            let t1 = _mm_unpackhi_epi32(v0, v1);
++            let t2 = _mm_unpacklo_epi32(v2, v3);
++            let t3 = _mm_unpackhi_epi32(v2, v3);
++            let s0 = _mm_add_epi32(t0, t1);
++            let s1 = _mm_add_epi32(t2, t3);
++            _mm_add_epi32(_mm_unpacklo_epi64(s0, s1), _mm_unpackhi_epi64(s0, s1))
++        }
++    }
++
++    /// Pure SSE2 version of `int128`: works on every x86-64 CPU (even without SSSE3 or AVX).
++    #[inline(always)]
++    #[allow(clippy::too_many_arguments)]
++    unsafe fn int128_sse2<const R: usize, const INT4: bool, const _V: bool>(act: &super::ActX, r0: usize, w: *const u8, sw: *const f32, g: usize, o: *mut f32, stride: usize, init: *const f32, c: usize) {
++        let (k, ng) = (act.k, act.ng);
++        let nb = g / if INT4 { 16 } else { 8 };
++        // SAFETY: as `int128`; pure SSE2 intrinsics only.
++        unsafe {
++            let aq = act.q.as_ptr().add(r0 * k);
++            let mut f = [[_mm_setzero_ps(); 2]; R];
++            for c in 0..ng {
++                for half in 0..2 {
++                    let a0: [[__m128i; 2]; R] = pair128_sse2::<R, INT4>(aq, k, w.add(16 * (2 * half)), c * nb, (c + 1) * nb);
++                    let a1: [[__m128i; 2]; R] = pair128_sse2::<R, INT4>(aq, k, w.add(16 * (2 * half + 1)), c * nb, (c + 1) * nb);
++                    let sw4 = _mm_loadu_ps(sw.add(c * 8 + 4 * half));
++                    for r in 0..R {
++                        let d = hsum4x4_i32_sse2(a0[r][0], a0[r][1], a1[r][0], a1[r][1]);
++                        let i = (r0 + r) * ng + c;
++                        let d = if INT4 { _mm_slli_epi32::<4>(_mm_sub_epi32(d, _mm_set1_epi32(8 * *act.sum.as_ptr().add(i)))) } else { d };
++                        let s = _mm_mul_ps(_mm_set1_ps(*act.s.as_ptr().add(i)), sw4);
++                        f[r][half] = _mm_add_ps(f[r][half], _mm_mul_ps(_mm_cvtepi32_ps(d), s));
++                    }
++                }
++            }
++            let mut t = [0f32; 8];
++            for r in 0..R {
++                _mm_storeu_ps(t.as_mut_ptr(), f[r][0]);
++                _mm_storeu_ps(t.as_mut_ptr().add(4), f[r][1]);
++                for j in 0..c {
++                    *o.add(r * stride + j) = t[j] + *init.add(j);
++                }
++            }
++        }
++    }
++
+     /// `kern::<rows, int4, extra...>(args)` for rows 1..=8.
+     macro_rules! int_rows {
+         ($rows:expr, $int4:expr, $kern:ident, $v:tt, $args:tt) => {
+@@ -5378,6 +5511,8 @@ mod x86 {
+             super::IntX86::AvxVnni => drive!(dvnni, "avxvnni,avx2,fma", int256, true, 4),
+             super::IntX86::Avx2 => drive!(d256, "avx2,fma", int256, false, 4),
+             super::IntX86::Avx => drive!(d128, "avx", int128, false, 4),
++            super::IntX86::Ssse3 => drive!(d_ssse3, "ssse3", int128, false, 4),
++            super::IntX86::Sse2 => drive!(d_sse2, "sse2", int128_sse2, false, 4),
+         }
+     }
+ 
+@@ -5410,6 +5545,515 @@ mod x86 {
+     }
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++#[allow(unsafe_code, clippy::approx_constant)]
++mod x86_act {
++    use core::arch::x86_64::*;
++
++    const EXP_P0: f32 = 0.001_333_355;
++    const EXP_P: [f32; 5] = [0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0];
++    const LN_Q0: f32 = -0.006_452_612_6;
++    const LN_Q: [f32; 7] = [0.036_084_52, -0.095_322_49, 0.167_647_85, -0.240_730_76, 0.331_798_26, -0.499_874_06, 0.999_996_4];
++
++    #[inline(always)]
++    unsafe fn exp2_pow_sse2(t: __m128) -> __m128 {
++        unsafe {
++            let mut i = _mm_cvttps_epi32(t);
++            let f = _mm_cvtepi32_ps(i);
++            i = _mm_add_epi32(i, _mm_castps_si128(_mm_cmpgt_ps(f, t)));
++            let fr = _mm_sub_ps(t, _mm_cvtepi32_ps(i));
++            let mut p = _mm_set1_ps(EXP_P0);
++            for k in EXP_P {
++                p = _mm_add_ps(_mm_mul_ps(p, fr), _mm_set1_ps(k));
++            }
++            let two_i = _mm_castsi128_ps(_mm_slli_epi32::<23>(_mm_add_epi32(i, _mm_set1_epi32(127))));
++            _mm_mul_ps(two_i, p)
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    #[inline]
++    unsafe fn exp2_pow_avx2(t: __m256) -> __m256 {
++        unsafe {
++            let i = _mm256_floor_ps(t);
++            let fr = _mm256_sub_ps(t, i);
++            let mut p = _mm256_set1_ps(EXP_P0);
++            for k in EXP_P {
++                p = _mm256_fmadd_ps(p, fr, _mm256_set1_ps(k));
++            }
++            let two_i = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(i), _mm256_set1_epi32(127))));
++            _mm256_mul_ps(two_i, p)
++        }
++    }
++
++    #[inline(always)]
++    unsafe fn hsum_sse2(v: __m128) -> f32 {
++        unsafe {
++            let s = _mm_add_ps(v, _mm_movehl_ps(v, v));
++            let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
++            _mm_cvtss_f32(s)
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    #[inline]
++    unsafe fn hsum_avx2(v: __m256) -> f32 {
++        unsafe {
++            let hi = _mm256_extractf128_ps::<1>(v);
++            let lo = _mm256_castps256_ps128(v);
++            hsum_sse2(_mm_add_ps(lo, hi))
++        }
++    }
++
++    #[inline(always)]
++    unsafe fn hmax_sse2(v: __m128) -> f32 {
++        unsafe {
++            let m = _mm_max_ps(v, _mm_movehl_ps(v, v));
++            let m = _mm_max_ss(m, _mm_shuffle_ps::<0x55>(m, m));
++            _mm_cvtss_f32(m)
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    #[inline]
++    unsafe fn hmax_avx2(v: __m256) -> f32 {
++        unsafe {
++            let hi = _mm256_extractf128_ps::<1>(v);
++            let lo = _mm256_castps256_ps128(v);
++            hmax_sse2(_mm_max_ps(lo, hi))
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    unsafe fn swoosh_affine_avx2(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
++        unsafe {
++            let va = _mm256_set1_ps(a);
++            let vb = _mm256_set1_ps(b);
++            let v_nshift = _mm256_set1_ps(-shift);
++            let v_nc = _mm256_set1_ps(-c);
++            let v_008 = _mm256_set1_ps(0.08);
++            let v_zero = _mm256_setzero_ps();
++            let v_abs_mask = _mm256_set1_ps(-0.0);
++            let v_nlog2e = _mm256_set1_ps(-core::f32::consts::LOG2_E);
++            let v_n126 = _mm256_set1_ps(-126.0);
++            let n8 = x.len() / 8 * 8;
++            let mut p = x.as_mut_ptr();
++            let end = p.add(n8);
++            while p < end {
++                let v = _mm256_loadu_ps(p);
++                let y = _mm256_fmadd_ps(v, vb, v_nshift);
++                let ay = _mm256_andnot_ps(v_abs_mask, y);
++                let t = _mm256_max_ps(_mm256_mul_ps(ay, v_nlog2e), v_n126);
++                let e = exp2_pow_avx2(t);
++                let mut q = _mm256_set1_ps(LN_Q0);
++                for k in LN_Q {
++                    q = _mm256_fmadd_ps(q, e, _mm256_set1_ps(k));
++                }
++                let sp = _mm256_fmadd_ps(e, q, _mm256_max_ps(y, v_zero));
++                let out = _mm256_fnmadd_ps(v_008, v, _mm256_fmadd_ps(va, sp, v_nc));
++                _mm256_storeu_ps(p, out);
++                p = p.add(8);
++            }
++            if n8 < x.len() {
++                swoosh_affine_sse2(&mut x[n8..], a, b, shift, c);
++            }
++        }
++    }
++
++    unsafe fn swoosh_affine_sse2(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
++        unsafe {
++            let va = _mm_set1_ps(a);
++            let vb = _mm_set1_ps(b);
++            let v_nshift = _mm_set1_ps(-shift);
++            let v_nc = _mm_set1_ps(-c);
++            let v_008 = _mm_set1_ps(0.08);
++            let v_zero = _mm_setzero_ps();
++            let v_abs_mask = _mm_set1_ps(-0.0);
++            let v_nlog2e = _mm_set1_ps(-core::f32::consts::LOG2_E);
++            let v_n126 = _mm_set1_ps(-126.0);
++            let n4 = x.len() / 4 * 4;
++            let mut p = x.as_mut_ptr();
++            let end = p.add(n4);
++            while p < end {
++                let v = _mm_loadu_ps(p);
++                let y = _mm_add_ps(_mm_mul_ps(v, vb), v_nshift);
++                let ay = _mm_andnot_ps(v_abs_mask, y);
++                let t = _mm_max_ps(_mm_mul_ps(ay, v_nlog2e), v_n126);
++                let e = exp2_pow_sse2(t);
++                let mut q = _mm_set1_ps(LN_Q0);
++                for k in LN_Q {
++                    q = _mm_add_ps(_mm_mul_ps(q, e), _mm_set1_ps(k));
++                }
++                let sp = _mm_add_ps(_mm_max_ps(y, v_zero), _mm_mul_ps(e, q));
++                let out = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(va, sp), v_nc), _mm_mul_ps(v_008, v));
++                _mm_storeu_ps(p, out);
++                p = p.add(4);
++            }
++            for v in &mut x[n4..] {
++                let y = b * *v - shift;
++                let sp = y.max(0.0) + super::ln(1.0 + super::exp(-y.abs()));
++                *v = a * sp - 0.08 * *v - c;
++            }
++        }
++    }
++
++    #[inline]
++    pub fn swoosh_affine(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
++        if super::x86() >= super::X86::Avx2 {
++            unsafe { swoosh_affine_avx2(x, a, b, shift, c) }
++        } else {
++            unsafe { swoosh_affine_sse2(x, a, b, shift, c) }
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    unsafe fn logistic_avx2(x: &mut [f32], mul_x: bool) {
++        unsafe {
++            let v_nlog2e = _mm256_set1_ps(-core::f32::consts::LOG2_E);
++            let v_126 = _mm256_set1_ps(126.0);
++            let v_n126 = _mm256_set1_ps(-126.0);
++            let v_one = _mm256_set1_ps(1.0);
++            let n8 = x.len() / 8 * 8;
++            let mut p = x.as_mut_ptr();
++            let end = p.add(n8);
++            while p < end {
++                let v = _mm256_loadu_ps(p);
++                let t = _mm256_max_ps(_mm256_min_ps(_mm256_mul_ps(v, v_nlog2e), v_126), v_n126);
++                let e = exp2_pow_avx2(t);
++                let sig = _mm256_div_ps(v_one, _mm256_add_ps(v_one, e));
++                let out = if mul_x { _mm256_mul_ps(v, sig) } else { sig };
++                _mm256_storeu_ps(p, out);
++                p = p.add(8);
++            }
++            if n8 < x.len() {
++                logistic_sse2(&mut x[n8..], mul_x);
++            }
++        }
++    }
++
++    unsafe fn logistic_sse2(x: &mut [f32], mul_x: bool) {
++        unsafe {
++            let v_nlog2e = _mm_set1_ps(-core::f32::consts::LOG2_E);
++            let v_126 = _mm_set1_ps(126.0);
++            let v_n126 = _mm_set1_ps(-126.0);
++            let v_one = _mm_set1_ps(1.0);
++            let n4 = x.len() / 4 * 4;
++            let mut p = x.as_mut_ptr();
++            let end = p.add(n4);
++            while p < end {
++                let v = _mm_loadu_ps(p);
++                let t = _mm_max_ps(_mm_min_ps(_mm_mul_ps(v, v_nlog2e), v_126), v_n126);
++                let e = exp2_pow_sse2(t);
++                let sig = _mm_div_ps(v_one, _mm_add_ps(v_one, e));
++                let out = if mul_x { _mm_mul_ps(v, sig) } else { sig };
++                _mm_storeu_ps(p, out);
++                p = p.add(4);
++            }
++            for v in &mut x[n4..] {
++                let s = super::sigmoid(*v);
++                *v = if mul_x { *v * s } else { s };
++            }
++        }
++    }
++
++    #[inline]
++    pub fn logistic(x: &mut [f32], mul_x: bool) {
++        if super::x86() >= super::X86::Avx2 {
++            unsafe { logistic_avx2(x, mul_x) }
++        } else {
++            unsafe { logistic_sse2(x, mul_x) }
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    unsafe fn softmax_avx2(x: &mut [f32]) {
++        unsafe {
++            let n = x.len();
++            let n8 = n / 8 * 8;
++            let ptr = x.as_mut_ptr();
++            let mut mv = _mm256_set1_ps(f32::MIN);
++            let mut p = ptr;
++            let end = ptr.add(n8);
++            while p < end {
++                mv = _mm256_max_ps(mv, _mm256_loadu_ps(p));
++                p = p.add(8);
++            }
++            let mut max = hmax_avx2(mv);
++            for &v in &x[n8..] {
++                if v > max {
++                    max = v;
++                }
++            }
++            let v_max = _mm256_set1_ps(max);
++            let v_log2e = _mm256_set1_ps(core::f32::consts::LOG2_E);
++            let v_n126 = _mm256_set1_ps(-126.0);
++            let mut sv = _mm256_setzero_ps();
++            p = ptr;
++            while p < end {
++                let v = _mm256_sub_ps(_mm256_loadu_ps(p), v_max);
++                let t = _mm256_max_ps(_mm256_mul_ps(v, v_log2e), v_n126);
++                let e = exp2_pow_avx2(t);
++                _mm256_storeu_ps(p, e);
++                sv = _mm256_add_ps(sv, e);
++                p = p.add(8);
++            }
++            let mut sum = hsum_avx2(sv);
++            for v in &mut x[n8..] {
++                let e = super::exp(*v - max);
++                *v = e;
++                sum += e;
++            }
++            let inv = 1.0 / sum;
++            let v_inv = _mm256_set1_ps(inv);
++            p = ptr;
++            while p < end {
++                _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), v_inv));
++                p = p.add(8);
++            }
++            for v in &mut x[n8..] {
++                *v *= inv;
++            }
++        }
++    }
++
++    unsafe fn softmax_sse2(x: &mut [f32]) {
++        unsafe {
++            let n = x.len();
++            let n4 = n / 4 * 4;
++            let ptr = x.as_mut_ptr();
++            let mut mv = _mm_set1_ps(f32::MIN);
++            let mut p = ptr;
++            let end = ptr.add(n4);
++            while p < end {
++                mv = _mm_max_ps(mv, _mm_loadu_ps(p));
++                p = p.add(4);
++            }
++            let mut max = hmax_sse2(mv);
++            for &v in &x[n4..] {
++                if v > max {
++                    max = v;
++                }
++            }
++            let v_max = _mm_set1_ps(max);
++            let v_log2e = _mm_set1_ps(core::f32::consts::LOG2_E);
++            let v_n126 = _mm_set1_ps(-126.0);
++            let mut sv = _mm_setzero_ps();
++            p = ptr;
++            while p < end {
++                let v = _mm_sub_ps(_mm_loadu_ps(p), v_max);
++                let t = _mm_max_ps(_mm_mul_ps(v, v_log2e), v_n126);
++                let e = exp2_pow_sse2(t);
++                _mm_storeu_ps(p, e);
++                sv = _mm_add_ps(sv, e);
++                p = p.add(4);
++            }
++            let mut sum = hsum_sse2(sv);
++            for v in &mut x[n4..] {
++                let e = super::exp(*v - max);
++                *v = e;
++                sum += e;
++            }
++            let inv = 1.0 / sum;
++            let v_inv = _mm_set1_ps(inv);
++            p = ptr;
++            while p < end {
++                _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), v_inv));
++                p = p.add(4);
++            }
++            for v in &mut x[n4..] {
++                *v *= inv;
++            }
++        }
++    }
++
++    #[inline]
++    pub fn softmax(x: &mut [f32]) {
++        if x.len() >= 8 && super::x86() >= super::X86::Avx2 {
++            unsafe { softmax_avx2(x) }
++        } else {
++            unsafe { softmax_sse2(x) }
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    unsafe fn sum_sq_avx2(x: &[f32]) -> f32 {
++        unsafe {
++            let n16 = x.len() / 16 * 16;
++            let mut p = x.as_ptr();
++            let end16 = p.add(n16);
++            let mut s0 = _mm256_setzero_ps();
++            let mut s1 = s0;
++            while p < end16 {
++                let v0 = _mm256_loadu_ps(p);
++                let v1 = _mm256_loadu_ps(p.add(8));
++                s0 = _mm256_fmadd_ps(v0, v0, s0);
++                s1 = _mm256_fmadd_ps(v1, v1, s1);
++                p = p.add(16);
++            }
++            let mut sum = hsum_avx2(_mm256_add_ps(s0, s1));
++            for &v in &x[n16..] {
++                sum += v * v;
++            }
++            sum
++        }
++    }
++
++    unsafe fn sum_sq_sse2(x: &[f32]) -> f32 {
++        unsafe {
++            let n8 = x.len() / 8 * 8;
++            let mut p = x.as_ptr();
++            let end8 = p.add(n8);
++            let mut s0 = _mm_setzero_ps();
++            let mut s1 = s0;
++            while p < end8 {
++                let v0 = _mm_loadu_ps(p);
++                let v1 = _mm_loadu_ps(p.add(4));
++                s0 = _mm_add_ps(s0, _mm_mul_ps(v0, v0));
++                s1 = _mm_add_ps(s1, _mm_mul_ps(v1, v1));
++                p = p.add(8);
++            }
++            let mut sum = hsum_sse2(_mm_add_ps(s0, s1));
++            for &v in &x[n8..] {
++                sum += v * v;
++            }
++            sum
++        }
++    }
++
++    #[inline]
++    pub fn sum_sq(x: &[f32]) -> f32 {
++        if x.len() >= 16 && super::x86() >= super::X86::Avx2 {
++            unsafe { sum_sq_avx2(x) }
++        } else {
++            unsafe { sum_sq_sse2(x) }
++        }
++    }
++
++    #[target_feature(enable = "avx2,fma")]
++    unsafe fn sum_diff_sq_avx2(x: &[f32], b: &[f32]) -> f32 {
++        unsafe {
++            let n16 = x.len() / 16 * 16;
++            let mut xp = x.as_ptr();
++            let mut bp = b.as_ptr();
++            let end16 = xp.add(n16);
++            let mut s0 = _mm256_setzero_ps();
++            let mut s1 = s0;
++            while xp < end16 {
++                let d0 = _mm256_sub_ps(_mm256_loadu_ps(xp), _mm256_loadu_ps(bp));
++                let d1 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(8)), _mm256_loadu_ps(bp.add(8)));
++                s0 = _mm256_fmadd_ps(d0, d0, s0);
++                s1 = _mm256_fmadd_ps(d1, d1, s1);
++                xp = xp.add(16);
++                bp = bp.add(16);
++            }
++            let mut sum = hsum_avx2(_mm256_add_ps(s0, s1));
++            for (&v, &bv) in x[n16..].iter().zip(&b[n16..]) {
++                let d = v - bv;
++                sum += d * d;
++            }
++            sum
++        }
++    }
++
++    unsafe fn sum_diff_sq_sse2(x: &[f32], b: &[f32]) -> f32 {
++        unsafe {
++            let n8 = x.len() / 8 * 8;
++            let mut xp = x.as_ptr();
++            let mut bp = b.as_ptr();
++            let end8 = xp.add(n8);
++            let mut s0 = _mm_setzero_ps();
++            let mut s1 = s0;
++            while xp < end8 {
++                let d0 = _mm_sub_ps(_mm_loadu_ps(xp), _mm_loadu_ps(bp));
++                let d1 = _mm_sub_ps(_mm_loadu_ps(xp.add(4)), _mm_loadu_ps(bp.add(4)));
++                s0 = _mm_add_ps(s0, _mm_mul_ps(d0, d0));
++                s1 = _mm_add_ps(s1, _mm_mul_ps(d1, d1));
++                xp = xp.add(8);
++                bp = bp.add(8);
++            }
++            let mut sum = hsum_sse2(_mm_add_ps(s0, s1));
++            for (&v, &bv) in x[n8..].iter().zip(&b[n8..]) {
++                let d = v - bv;
++                sum += d * d;
++            }
++            sum
++        }
++    }
++
++    #[inline]
++    pub fn sum_diff_sq(x: &[f32], b: &[f32]) -> f32 {
++        if x.len() >= 16 && super::x86() >= super::X86::Avx2 {
++            unsafe { sum_diff_sq_avx2(x, b) }
++        } else {
++            unsafe { sum_diff_sq_sse2(x, b) }
++        }
++    }
++
++    #[cfg(test)]
++    pub fn check_all() {
++        let xs: Vec<f32> = (-200..=200).map(|i| i as f32 * 0.08).collect();
++        let bs: Vec<f32> = (0..xs.len()).map(|i| (i as f32 * 0.13).sin()).collect();
++        // swoosh_affine (swoosh_r)
++        let mut s_sse = xs[..xs.len() / 4 * 4].to_vec();
++        let mut s_avx = s_sse.clone();
++        unsafe { swoosh_affine_sse2(&mut s_sse, 1.0, 1.0, 1.0, 0.313_261_7) };
++        if super::x86() >= super::X86::Avx2 {
++            unsafe { swoosh_affine_avx2(&mut s_avx, 1.0, 1.0, 1.0, 0.313_261_7) };
++        }
++        for (i, &v) in xs[..s_sse.len()].iter().enumerate() {
++            let y = v - 1.0;
++            let want = y.max(0.0) + (1.0 + (-y.abs()).exp()).ln() - 0.08 * v - 0.313_261_7;
++            assert!((s_sse[i] - want).abs() < 2e-4, "swoosh sse2[{i}]: got {} want {}", s_sse[i], want);
++            if super::x86() >= super::X86::Avx2 {
++                assert!((s_avx[i] - want).abs() < 2e-4, "swoosh avx2[{i}]: got {} want {}", s_avx[i], want);
++            }
++        }
++        // logistic (sigmoid + silu)
++        for mul_x in [false, true] {
++            let mut l_sse = xs.clone();
++            let mut l_avx = xs.clone();
++            unsafe { logistic_sse2(&mut l_sse, mul_x) };
++            if super::x86() >= super::X86::Avx2 {
++                unsafe { logistic_avx2(&mut l_avx, mul_x) };
++            }
++            for (i, &v) in xs.iter().enumerate() {
++                let s = 1.0 / (1.0 + (-v).exp());
++                let want = if mul_x { v * s } else { s };
++                assert!((l_sse[i] - want).abs() < 2e-4, "logistic sse2[{i}] mul={mul_x}: {} vs {}", l_sse[i], want);
++                if super::x86() >= super::X86::Avx2 {
++                    assert!((l_avx[i] - want).abs() < 2e-4, "logistic avx2[{i}] mul={mul_x}: {} vs {}", l_avx[i], want);
++                }
++            }
++        }
++        // softmax
++        let mut sm_sse = xs[..137].to_vec();
++        let mut sm_avx = sm_sse.clone();
++        unsafe { softmax_sse2(&mut sm_sse) };
++        if super::x86() >= super::X86::Avx2 {
++            unsafe { softmax_avx2(&mut sm_avx) };
++        }
++        let max = xs[..137].iter().copied().fold(f32::MIN, f32::max);
++        let ex: Vec<f32> = xs[..137].iter().map(|v| (v - max).exp()).collect();
++        let sum: f32 = ex.iter().sum();
++        for (i, &e) in ex.iter().enumerate() {
++            let want = e / sum;
++            assert!((sm_sse[i] - want).abs() < 1e-5, "softmax sse2[{i}]: {} vs {}", sm_sse[i], want);
++            if super::x86() >= super::X86::Avx2 {
++                assert!((sm_avx[i] - want).abs() < 1e-5, "softmax avx2[{i}]: {} vs {}", sm_avx[i], want);
++            }
++        }
++        // sum_sq / sum_diff_sq
++        let want_sq: f32 = xs.iter().map(|v| v * v).sum();
++        let want_dsq: f32 = xs.iter().zip(&bs).map(|(a, b)| (a - b) * (a - b)).sum();
++        assert!((unsafe { sum_sq_sse2(&xs) } - want_sq).abs() / want_sq < 1e-5);
++        assert!((unsafe { sum_diff_sq_sse2(&xs, &bs) } - want_dsq).abs() / want_dsq < 1e-5);
++        if super::x86() >= super::X86::Avx2 {
++            assert!((unsafe { sum_sq_avx2(&xs) } - want_sq).abs() / want_sq < 1e-5);
++            assert!((unsafe { sum_diff_sq_avx2(&xs, &bs) } - want_dsq).abs() / want_dsq < 1e-5);
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -5527,14 +6171,23 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn x86_act_accuracy() {
++        x86_act::check_all();
++    }
++
+     /// The x86-64 integer kernels give the bits of the portable integer product (`tile_scalar`).
+     #[cfg(all(target_arch = "x86_64", feature = "std"))]
+     #[test]
+     fn x86_int_same_bits() {
+-        if x86() < X86::Avx {
+-            return;
++        let mut kerns = vec![IntX86::Sse2];
++        if std::arch::is_x86_feature_detected!("ssse3") {
++            kerns.push(IntX86::Ssse3);
++        }
++        if x86() >= X86::Avx {
++            kerns.push(IntX86::Avx);
+         }
+-        let mut kerns = vec![IntX86::Avx];
+         if x86() >= X86::Avx2 {
+             kerns.push(IntX86::Avx2);
+             if std::arch::is_x86_feature_detected!("avxvnni") {
+diff --git a/src/lib.rs b/src/lib.rs
+index a08306e..a703a10 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -263,10 +263,13 @@ pub struct Options {
+     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
+     /// window, count its time against the re-decode budget, and space out periodic re-decodes.
+     pub low_cpu: bool,
++    /// Ultra-fast power-saver live mode (`low_cpu >= 2` in C API): skips the redundant streaming pass and all
++    /// mid-sentence re-decodes, running a single full-context pass only at pauses (0.32 s), 12 s cap, or finish().
++    pub ultra_fast: bool,
+ }
+ 
+ impl Default for Options {
+     fn default() -> Options {
+-        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
++        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false, ultra_fast: false }
+     }
+ }
+diff --git a/src/model.rs b/src/model.rs
+index d4b0651..9325fae 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -479,7 +479,7 @@ fn swoosh_r(x: &mut [f32]) {
+ 
+ /// softplus(v - shift) - 0.08 v - c, in place.
+ fn swoosh(x: &mut [f32], shift: f32, c: f32) {
+-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
++    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+     let x = {
+         let n = x.len() / 4 * 4;
+         crate::kernels::swoosh4(&mut x[..n], shift, c);
+@@ -2469,30 +2469,42 @@ impl Model {
+         if d == 0 || enc.len() < te * d {
+             return (Vec::new(), None);
+         }
+-        let enc = &enc[..te * d];
+         let mut dec = Decoding::new(self, lang);
+-        let toks = self.greedy(enc, te, lang, &mut dec, 0);
+-        let p = self.head.as_ref().map(|h| {
+-            let n = te.min(HEAD_K);
+-            let mut last = vec![0.0; HEAD_K * d];
+-            last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
+-            let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
+-            let mut ctx = vec![0u32; self.context];
+-            ctx.extend(&ids);
+-            let mut y = self.decoder_y(&ctx);
+-            if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
+-                let (mut hs, mut cs) = (vec![0.0; l.hidden], vec![0.0; l.hidden]);
+-                for &i in [0].iter().chain(&ids) {
+-                    l.step(&self.dec_emb.row(i), &mut hs, &mut cs);
+-                }
+-                let p = l.proj.apply(&hs, 1);
+-                y.iter_mut().zip(&p).for_each(|(a, b)| *a += l.gate * b);
+-            }
+-            h.prob(&last, n, &y)
+-        });
++        let toks = self.greedy(&enc[..te * d], te, lang, &mut dec, 0);
++        let p = self.head_prob_on(enc, te, &toks);
+         (toks, p)
+     }
+ 
++    /// End-of-turn probability from an already-computed encoder output and decoded tokens
++    /// (skips re-encoding and re-running greedy decoding).
++    pub fn head_prob_on(&self, enc: &[f32], te: usize, toks: &[Token]) -> Option<f32> {
++        let h = self.head.as_ref()?;
++        if te == 0 {
++            return None;
++        }
++        let d = self.zap.as_ref().map_or_else(|| self.stacks.iter().map(|s| s.dim).max().unwrap_or(0), |z| z.enc_dim);
++        if d == 0 || enc.len() < te * d {
++            return None;
++        }
++        let enc = &enc[..te * d];
++        let n = te.min(HEAD_K);
++        let mut last = vec![0.0; HEAD_K * d];
++        last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
++        let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
++        let mut ctx = vec![0u32; self.context];
++        ctx.extend(&ids);
++        let mut y = self.decoder_y(&ctx);
++        if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
++            let (mut hs, mut cs) = (vec![0.0; l.hidden], vec![0.0; l.hidden]);
++            for &i in [0].iter().chain(&ids) {
++                l.step(&self.dec_emb.row(i), &mut hs, &mut cs);
++            }
++            let p = l.proj.apply(&hs, 1);
++            y.iter_mut().zip(&p).for_each(|(a, b)| *a += l.gate * b);
++        }
++        Some(h.prob(&last, n, &y))
++    }
++
+     pub fn has_head(&self) -> bool {
+         self.head.is_some()
+     }
+diff --git a/src/session.rs b/src/session.rs
+index d245158..6e19be0 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -84,6 +84,7 @@ pub struct Session<'m> {
+     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
+     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
+     ctx_graphs: Vec<Option<crate::context::ContextGraph>>, // per-language context biasing graphs for full-context re-decodes
++    pre_eou: Option<(Vec<i64>, Vec<f32>, usize, Vec<Token>)>, // single-pass (map, enc, te, greedy_toks) from EOU check -> end_sentence()
+ }
+ 
+ impl<'m> Session<'m> {
+@@ -92,6 +93,7 @@ impl<'m> Session<'m> {
+     pub fn new(m: &'m Models, langs: &[&str], opt: Options) -> Session<'m> {
+         let langs = allowed(m, langs);
+         let lang = m.asr.lang_index(&opt.start_lang).filter(|l| langs.contains(l)).unwrap_or(langs[0]);
++        let skip_stream = opt.ultra_fast;
+         Session {
+             m,
+             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+@@ -128,7 +130,7 @@ impl<'m> Session<'m> {
+             finished: false,
+             ev: Vec::new(),
+             unfinished: false,
+-            skip_stream: false,
++            skip_stream,
+             stream_secs: 0.0,
+             stream_aud: 0,
+             open_ends: Vec::new(),
+@@ -136,6 +138,7 @@ impl<'m> Session<'m> {
+             last_frozen: Vec::new(),
+             committed: Vec::new(),
+             ctx_graphs: Vec::new(),
++            pre_eou: None,
+         }
+     }
+ 
+@@ -207,8 +210,10 @@ impl<'m> Session<'m> {
+         if !self.skip_stream {
+             self.stream.finish();
+         }
+-        self.redecode(true);
+-        self.close_last();
++        let closed_inline = self.redecode_inner(true, true);
++        if !closed_inline {
++            self.close_last();
++        }
+         self.commit(true);
+         self.stoks.clear();
+         self.display();
+@@ -361,26 +366,81 @@ impl<'m> Session<'m> {
+     }
+ 
+     fn redecode(&mut self, final_pass: bool) {
++        self.redecode_inner(final_pass, false);
++    }
++
++    /// Re-decode the open region. When `close_inline` is true (at `finish()`), reuse the single encoder pass
++    /// (and greedy tokens when `beam == 1`) to run the EOU head without re-encoding or re-decoding.
++    /// Returns true if the EOU head check was already handled inline.
++    fn redecode_inner(&mut self, final_pass: bool, close_inline: bool) -> bool {
+         // left context, by how the last sentence was cut: none after an end of utterance, 1 s after a dot inside a
+         // re-decode, 4 s after a forced cut mid-sentence
+         let a = self.aud0.max(self.open0 - self.ctx_len) / FR;
+         let b = self.pos / FR; // frames (cuts and the buffer are frame aligned)
+         if b * FR - self.open0 < SR / 5 {
+-            return;
+-        }
+-        let (x, map) = {
+-            let (fr, v) = self.frames(a, b);
+-            compress(fr, v, a)
++            self.pre_eou = None;
++            return false;
++        }
++        let pre = if final_pass { self.pre_eou.take() } else { None };
++        // Single-pass finish + EOU: only when there is one language, no left context, and open0 covers the turn.
++        let inline_eou = close_inline
++            && pre.is_none()
++            && self.m.asr.has_head()
++            && self.langs.len() == 1
++            && self.ctx_len == 0
++            && self.open0 >= self.turn0;
++        let (x, map) = match &pre {
++            Some((m, _, _, _)) => (Vec::new(), m.clone()),
++            None => {
++                let (fr, v) = self.frames(a, b);
++                let (mut x, map) = compress(fr, v, a);
++                if inline_eou {
++                    // Exact silence the EOU head expects (0.24 s after speech), matching `file.rs` single-pass EOU.
++                    let pad = (PAD - self.quiet.min(PAD)) as usize * FR as usize;
++                    x.truncate(map.len() * FR as usize);
++                    x.resize(x.len() + pad, 0.0);
++                }
++                (x, map)
++            }
+         };
+         self.dec_len = map.len() as i64 * FR;
+         if map.is_empty() {
+-            return;
++            return false;
+         }
+         let t0 = self.now();
+         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
+         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
+         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
+-        let (tk, picked) = self.m.full(&x, &self.langs, beam, true, &self.ctx_graphs);
++        let mut eou_p: Option<f32> = None;
++        let mut did_inline_eou = false;
++        let (tk, picked) = if let Some((_, enc, te, greedy_tk)) = pre {
++            if beam <= 1 {
++                (greedy_tk, Some(self.lang))
++            } else {
++                let cg = self.ctx_graphs.get(self.lang).and_then(|c| c.as_ref());
++                (self.m.asr.search(&enc, te, self.lang, beam, true, cg), Some(self.lang))
++            }
++        } else if inline_eou {
++            if let Some((enc, te)) = self.m.asr.encode_audio(&x, self.lang) {
++                let cg = self.ctx_graphs.get(self.lang).and_then(|c| c.as_ref());
++                let tk = self.m.asr.search(&enc, te, self.lang, beam, true, cg);
++                let last_words = words(&self.m.asr.pieces, &tk, 0.0);
++                let lang = &self.m.asr.langs[self.lang];
++                if last_words.last().is_some_and(|w| open_end(&w.w, lang)) {
++                    eou_p = if beam <= 1 {
++                        self.m.asr.head_prob_on(&enc, te, &tk)
++                    } else {
++                        self.m.asr.head_on(&enc, te, self.lang).1
++                    };
++                }
++                did_inline_eou = true;
++                (tk, Some(self.lang))
++            } else {
++                (Vec::new(), Some(self.lang))
++            }
++        } else {
++            self.m.full(&x, &self.langs, beam, true, &self.ctx_graphs)
++        };
+         if let Some(l) = picked.filter(|&l| l != self.lang) {
+             // the model picked another language: the stream follows
+             self.lang = l;
+@@ -393,12 +453,13 @@ impl<'m> Session<'m> {
+         };
+         if !self.skip_stream && x.len() >= SR as usize {
+             let rtf = secs / (x.len() as f64 / SR as f64);
+-            if rtf > 0.45 {
++            let rtf_lim = if self.opt.low_cpu { 0.25 } else { 0.45 };
++            if rtf > rtf_lim {
+                 self.skip_stream = true;
+                 self.stoks.clear();
+             }
+         }
+-        let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 3.0 } else { 2.0 };
++        let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 7.0 } else { 2.0 };
+         self.gap = mult * secs * SR as f64;
+         // output frames are 40 ms = one input frame: back to the original timeline
+         let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
+@@ -421,7 +482,20 @@ impl<'m> Session<'m> {
+         self.full_at = b * FR;
+         self.full_dirty = false;
+         self.ntok = self.stoks.len();
++        if did_inline_eou {
++            let lang = &self.m.asr.langs[self.lang];
++            if self.open.last().is_some_and(|w| open_end(&w.w, lang)) {
++                if let Some(p) = eou_p {
++                    self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
++                    if let Some(last) = self.open.last_mut() {
++                        last.w = close(&last.w, p > 0.5, lang);
++                    }
++                }
++            }
++            return true;
++        }
+         self.commit(false);
++        false
+     }
+ 
+     /// The first n open words are final; the open region restarts at sample `cut`, with `ctx` samples of left context.
+@@ -471,11 +545,13 @@ impl<'m> Session<'m> {
+             self.freeze(j + 1, cut, SR);
+             return;
+         }
+-        // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
+-        if self.dec_len > CAP && ws.len() > 1 {
++        // no dot: when the re-decoded audio passes CAP (7 s in ultra_fast), cut at the longest pause between words
++        let cap = if self.opt.ultra_fast { 7 * SR } else { CAP };
++        if self.dec_len > cap && ws.len() > 1 {
+             if let Some(j) = longest_pause(ws) {
+                 let cut = at(j);
+-                self.freeze(j + 1, cut, CTX);
++                let ctx = if self.opt.ultra_fast { 2 * SR } else { CTX };
++                self.freeze(j + 1, cut, ctx);
+             }
+         }
+     }
+@@ -484,7 +560,12 @@ impl<'m> Session<'m> {
+     /// stream; a dot is added if the model wrote none.
+     fn end_sentence(&mut self) {
+         let p0 = self.pos - self.quiet * FR; // where the pause began
+-        if self.full_dirty || self.full_at < self.pos - FR {
++        let need_redecode = if self.opt.ultra_fast {
++            self.full_dirty
++        } else {
++            self.full_dirty || self.full_at < self.pos - FR
++        };
++        if need_redecode {
+             self.redecode(true);
+         }
+         let o0 = self.open0 as f64 / SR as f64;
+@@ -535,9 +616,10 @@ impl<'m> Session<'m> {
+             if let (Some(a), Some(b)) = (t0, self.now()) {
+                 self.stream_secs += b - a;
+                 self.stream_aud += FR;
+-                // if streaming alone takes >55% of real time over >= 1 s of audio, we can't keep up running both
+-                // passes: drop streaming and rely on the full-context second pass directly
+-                if self.stream_aud >= SR && self.stream_secs / (self.stream_aud as f64 / SR as f64) > 0.55 {
++                // if streaming alone takes >55% of real time (25% in low_cpu) over >= 1 s of audio, we can't keep up
++                // running both passes: drop streaming and rely on the full-context second pass directly
++                let lim = if self.opt.low_cpu { 0.25 } else { 0.55 };
++                if self.stream_aud >= SR && self.stream_secs / (self.stream_aud as f64 / SR as f64) > lim {
+                     self.skip_stream = true;
+                     self.stoks.clear();
+                 }
+@@ -560,11 +642,14 @@ impl<'m> Session<'m> {
+             self.spoke = true;
+             self.eou = false;
+             self.unfinished = false;
++            self.pre_eou = None; // new speech arrived: discard cached pause encode
+         } else if self.spoke {
+             let q = self.quiet + 1;
+             self.quiet = q; // end_sentence reads where the pause began
+             let head = self.m.asr.has_head();
+-            let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
++            let eou_win = if self.opt.ultra_fast { 6 * SR } else if self.opt.low_cpu { 10 * SR } else { 30 * SR };
++            let eou_at = if self.opt.ultra_fast { 5 } else { 12 };
++            let max_quiet = if self.opt.ultra_fast { 14 } else if head { 75 } else { 40 };
+             if head && !self.opt.low_cpu && q == 6 {
+                 let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                 if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
+@@ -575,19 +660,49 @@ impl<'m> Session<'m> {
+                         self.unfinished = true;
+                     }
+                 }
+-            } else if head && q == 12 {
++            } else if head && q == eou_at {
+                 // a "not done" at 0.24 s is asked again on the longer silence (still inside the head's 0-0.5 s);
+-                // in low_cpu mode this is the single EOU check per pause, and its time counts toward `self.gap`
++                // in low_cpu mode this is the single EOU check per pause (at 0.32 s in ultra_fast, 0.48 s otherwise)
+                 let mut end = self.eou;
+                 if !end {
+                     let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                     let t0 = if self.opt.low_cpu { self.now() } else { None };
+-                    let x = self.audio(from, self.pos);
+-                    if let Some(p) = self.m.eou(x, self.lang) {
++                    let share_a = self.aud0.max(self.open0 - self.ctx_len);
++                    let share = self.langs.len() == 1
++                        && (self.ctx_len == 0 || self.opt.ultra_fast)
++                        && share_a >= self.turn0;
++                    let (prob, cached_len) = if share {
++                        let a = share_a / FR;
++                        let b = self.pos / FR;
++                        let (mut x, map) = {
++                            let (fr, v) = self.frames(a, b);
++                            compress(fr, v, a)
++                        };
++                        x.truncate(map.len() * FR as usize);
++                        let xl = x.len();
++                        let res = self.m.asr.encode_audio(&x, self.lang).and_then(|(enc, te)| {
++                            let (toks, p) = self.m.asr.head_on(&enc, te, self.lang);
++                            p.map(|p| (p, map, enc, te, toks))
++                        });
++                        match res {
++                            Some((p, map, enc, te, toks)) => {
++                                if p > 0.5 || self.opt.ultra_fast {
++                                    // In ultra_fast, cache even on p <= 0.5 so max_quiet/finish reuses it without re-encoding
++                                    self.pre_eou = Some((map, enc, te, toks));
++                                }
++                                (Some(p), xl)
++                            }
++                            None => (None, xl),
++                        }
++                    } else {
++                        let x = self.audio(from, self.pos);
++                        (self.m.eou(x, self.lang), x.len())
++                    };
++                    if let Some(p) = prob {
+                         if self.opt.low_cpu {
+                             let secs = match (t0, self.now()) {
+                                 (Some(a), Some(b)) => b - a,
+-                                _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
++                                _ => cached_len as f64 / SR as f64 * self.opt.decode_rtf as f64,
+                             };
+                             self.gap += 3.0 * secs * SR as f64;
+                         }
+@@ -600,7 +715,7 @@ impl<'m> Session<'m> {
+                 if end {
+                     self.end_sentence();
+                 }
+-            } else if q == if head { 75 } else { 40 } {
++            } else if q == max_quiet {
+                 self.end_sentence();
+             }
+             self.quiet = q - 1;
+@@ -613,9 +728,25 @@ impl<'m> Session<'m> {
+         if self.stoks.len() > self.ntok {
+             self.full_dirty = true; // the stream heard something even if the VAD did not say so
+         }
+-        // at most ~1/3 of real time on re-decodes (1/4 in low_cpu): the next one waits for 2x (3x) the audio the last one took
+-        let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
++        // In ultra_fast mode: skip ALL mid-sentence re-decodes (only run once at pauses/finish, or at a brief
++        // pause of 0.24 s once open audio reaches 7 s using beam for higher accuracy) -> fast commits and better accuracy.
++        if self.opt.ultra_fast {
++            if self.full_dirty && (self.pos - self.open0) >= 7 * SR && self.quiet >= 6 {
++                self.redecode(true);
++            }
++            return;
++        }
++        // at most ~1/3 of real time on re-decodes (in low_cpu: ~1/6 while streaming is running, less aggressive
++        // spacing once streaming is dropped): the next one waits for mult x the audio the last one took.
++        // Also avoid a throwaway re-decode right before the 0.48 s EOU check in low_cpu mode.
++        let refresh = if self.opt.low_cpu {
++            if self.skip_stream { REFRESH * 4 } else { REFRESH * 10 }
++        } else {
++            REFRESH
++        };
++        let wait_eou = self.opt.low_cpu && self.m.asr.has_head() && self.spoke && self.quiet >= PAUSE && self.quiet < 12;
+         if self.full_dirty
++            && !wait_eou
+             && (self.pos - self.full_at) as f64 >= self.gap
+             && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
+         {
+diff --git a/src/zapformer.rs b/src/zapformer.rs
+index 7a54c72..6818035 100644
+--- a/src/zapformer.rs
++++ b/src/zapformer.rs
+@@ -23,7 +23,7 @@ fn softplus(x: f32) -> f32 {
+ 
+ /// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542175, in place.
+ fn swash(x: &mut [f32]) {
+-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
++    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+     let x = {
+         let n = x.len() / 4 * 4;
+         crate::kernels::swash4(&mut x[..n]);
+@@ -34,7 +34,7 @@ fn swash(x: &mut [f32]) {
+ 
+ /// SiLU(x) = x * sigmoid(x), in place.
+ fn silu(x: &mut [f32]) {
+-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
++    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+     let x = {
+         let n = x.len() / 4 * 4;
+         crate::kernels::silu4(&mut x[..n]);
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/.cargo/config.toml
+@@ -0,0 +1,2 @@
++[target.x86_64-pc-windows-gnu]
++linker = "x86_64-w64-mingw32-gcc"
