@@ -76,7 +76,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$pkg\engine", "$pkg\models", "$pkg\tests", "release" | Out-Null
           Copy-Item target\release\mumli.exe "$pkg\Mumli.exe" -Force
           Copy-Item engine\tinyasr.dll "$pkg\engine\tinyasr.dll" -Force
-          Copy-Item tests\sample_ar.mp3 "$pkg\tests\sample_ar.mp3" -Force
+          Copy-Item tests\sample_ar.wav "$pkg\tests\sample_ar.wav" -Force
           foreach ($m in @("ar.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar")) {
             Copy-Item "models\$m" "$pkg\models\$m" -Force
           }

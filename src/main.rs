@@ -211,14 +211,20 @@ fn run_selftest(args: &Args) -> i32 {
         },
     );
 
-    let sample = [PathBuf::from("tests/sample_ar.mp3"), base_dir().join("tests/sample_ar.mp3")]
-        .into_iter()
-        .find(|p| p.is_file());
+    let sample = [
+        PathBuf::from("tests/sample_ar.wav"),
+        base_dir().join("tests/sample_ar.wav"),
+        PathBuf::from("tests/sample_ar.mp3"),
+        base_dir().join("tests/sample_ar.mp3"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
     if let (Some(sample_path), Ok(eng)) = (
         sample.as_ref(),
         load_engine(&args.models, args.lib.as_deref(), "ar"),
     ) {
-        if let Ok(pcm) = audio::load_audio(sample_path) {
+        match audio::load_audio(sample_path) {
+            Ok(pcm) => {
             let dur = pcm.len() as f64 / SAMPLE_RATE as f64;
             let t0 = Instant::now();
             let text = eng
@@ -257,8 +263,10 @@ fn run_selftest(args: &Args) -> i32 {
                 "الإملاء الحي",
                 &format!("{:.2}ث | {} حرف | «{}»", t_live.elapsed().as_secs_f64(), committed.chars().count(), committed.chars().take(36).collect::<String>()),
             );
-        } else {
-            report(false, "التفريغ", "تعذّر فك ترميز العيّنة");
+            }
+            Err(e) => {
+                report(false, "التفريغ", &format!("تعذّر فك ترميز العيّنة: {}", e));
+            }
         }
     } else {
         report(false, "التفريغ", "تعذّر تحميل المحرّك أو العيّنة");
