@@ -13,12 +13,12 @@
 
 | العنصر | Python (`v1.1.0`) | **Rust (`v2.0.0`)** |
 | --- | --- | --- |
-| حجم البرنامج التنفيذي | `Mumli.exe` + `_internal/` | **`Mumli.exe` ≈ `990 KB`** (ملف واحد!) |
-| حجم حزمة التحديث (`-app.zip`) | ≈ **53 MB** | ≈ **~2 MB** (وفّر 96% من الباقة!) |
+| حجم البرنامج التنفيذي | `Mumli.exe` + `_internal/` | **`Mumli.exe` ≈ `883 KB`** (ملف واحد!) |
+| حجم حزمة التحديث (`-app.zip`) | ≈ **53 MB** | **`1.36 MB`** (وفّر 97.4% من الباقة!) |
 | تبعيات خارجية / `crates.io` | PySide6 / WebView2 / PyAV / NumPy | **`0` تبعيات خارجية** |
 | فتح النافذة الرسومية | `1.5–2.1s` (+ `12–41s` مع WebView2) | **< `0.05s` فوري** |
 | ذاكرة الواجهة (بدون النموذج) | ≈ `105–109 MB` | **≈ `10–15 MB`** |
-| التفريغ (`9.7s` عربي) | `0.54–0.64s` | **`0.52s` (`RTF 0.05x`)** |
+| التفريغ (`9.7s` عربي) | `0.54–0.64s` | **`0.29s` (`RTF 0.03x` على ويندوز)** |
 | خطر `Lock` Deadlock | كان ممكنًا في الخيوط | **مستحيل بالتصميم** (حلقة حدث موحّدة) |
 
 ---
@@ -60,9 +60,9 @@
 
 ## 📦 التحميل والتشغيل (ويندوز)
 
-1. حمّل الحزمة الكاملة `mumli-desktop-<نسخة>-windows.zip` (≈66MB شاملة النماذج) مرة واحدة فقط من [الإصدارات](https://github.com/ARK024/mumli-desktop/releases/latest).
+1. حمّل الحزمة الكاملة `mumli-desktop-<نسخة>-windows.zip` (`65.67 MB` شاملة النماذج) مرة واحدة فقط من [الإصدارات](https://github.com/ARK024/mumli-desktop/releases/latest).
 2. استخرج المجلد وشغّل `Mumli.exe`.
-3. في أي تحديث قادم، حمّل **حزمة التحديث فقط** `mumli-desktop-<نسخة>-windows-app.zip` (**≈2MB فقط**!) واستبدل `Mumli.exe` و`engine\tinyasr.dll` مع إبقاء مجلد `models\`.
+3. في أي تحديث قادم، حمّل **حزمة التحديث فقط** `mumli-desktop-<نسخة>-windows-app.zip` (**`1.36 MB` فقط**!) واستبدل `Mumli.exe` و`engine\tinyasr.dll` مع إبقاء مجلد `models\`.
 
 ---
 
@@ -82,7 +82,7 @@ cargo build --release --offline
 
 # بناء ويندوز (cross-compile من لينكس)
 cargo build --release --offline --target x86_64-pc-windows-gnu
-# الناتج: target/x86_64-pc-windows-gnu/release/mumli.exe (~990 KB)
+# الناتج: target/x86_64-pc-windows-gnu/release/mumli.exe (~992 KB cross / ~883 KB Windows CI)
 ```
 
 ---
