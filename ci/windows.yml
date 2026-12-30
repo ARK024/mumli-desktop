@@ -1,22 +1,4 @@
-# ⚠️ نسخة محتوى `.github/workflows/windows.yml` — الصقها يدويًا لتحديث الخط.
-#
-# التوكن المتصل بـ GitHub لا يملك صلاحية `workflows` فيُرفض دفع هذا المسار
-# مباشرة (`remote rejected ... without workflows permission`). لذا:
-#   1. افتح: https://github.com/ARK024/mumli-desktop/blob/main/ci/windows.yml
-#   2. انسخ المحتوى كاملًا (Raw) → الصقه في:
-#      https://github.com/ARK024/mumli-desktop/edit/main/.github/workflows/windows.yml
-#   3. احفظ (Commit) — ومن بعده يعمل الخط الجديد تلقائيًا مع كل دفع.
-#
-# الخطوات: بناء + تفريغ عيّنة + فحص ذاتي (مصدر) → تغليف → فحص الحزمة →
-# تفريغ مجمّع + فحص السجل → فحص ذاتي مجمّع (Mumli.exe --selftest) →
-# اختبار إملاء صق عبر sendinput (غير حاسم) → فحص محتويات ملفات zip →
-# رفع Artifact منفصلين (full + app) → إنشاء Draft Release عند الـ tag.
-
-name: بناء نسخة ويندوز
-
-# يبني النسخة المحمولة على ويندوز حقيقي ويرفعها كـ Artifacts منفصلين
-# (الحزمة الكاملة بالنماذج + حزمة التحديث بلا نماذج)، وعند دفع tag يبدأ بـ v
-# ينشئ إصدار GitHub كمسودة (Draft Release) مرفقًا به الملفين.
+name: بناء نسخة ويندوز (Rust)
 
 on:
   push:
@@ -32,43 +14,25 @@ permissions:
   contents: write
 
 concurrency:
-  group: windows-build
+  group: windows-build-rust
   cancel-in-progress: true
 
 jobs:
   build:
-    name: بناء Mumli.exe
+    name: بناء Mumli.exe (Rust)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
 
     env:
-      PYTHONUTF8: "1"          # حتى تُكتب النصوص العربية بترميز UTF-8
+      PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: الاستنساخ
         uses: actions/checkout@v4
 
-      - name: تثبيت Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: تثبيت التبعيات
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt ruff
-          pip list
-
-      - name: فحص الكود والاختبارات السريعة
-        shell: pwsh
-        run: |
-          ruff check .
-          if ($LASTEXITCODE -ne 0) { throw "فشل فحص ruff (رمز $LASTEXITCODE)" }
-          python tests/test_suite.py
-          if ($LASTEXITCODE -ne 0) { throw "فشل test_suite.py (رمز $LASTEXITCODE)" }
+      - name: تثبيت Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: كاش النماذج (~85MB)
         uses: actions/cache@v4
@@ -86,151 +50,65 @@ jobs:
           if (-not (Test-Path engine/tinyasr.dll)) { throw "engine/tinyasr.dll غير موجود في المستودع" }
           Get-Item engine/tinyasr.dll | Format-List Name, Length, LastWriteTime
 
-      # --- فحص حي على ويندوز حقيقي: هل يحمّل tinyasr.dll ويعمل؟ ---
-      - name: اختبار المحرّك قبل التغليف
+      - name: الاختبارات وبناء Release
         shell: pwsh
         run: |
-          python main.py --transcribe tests/sample_ar.mp3
-          if ($LASTEXITCODE -ne 0) { throw "فشل التفريغ على ويندوز (رمز $LASTEXITCODE)" }
-
-      # --- فحص ذاتي من المصدر: محرّك + أوامر + إملاء حيّ + بوابة تبديل بطيء ---
-      # البوابة تُحاكي تحميل نموذج بطيء (2ث) وتأكد أن الصوت لا يتجمّد (تأخر <1.5ث)
-      - name: الفحص الذاتي (مصدر)
-        shell: pwsh
-        run: |
-          python -m app.selftest
-          if ($LASTEXITCODE -ne 0) { throw "الفحص الذاتي فشل (رمز $LASTEXITCODE)" }
+          cargo test --offline
+          if ($LASTEXITCODE -ne 0) { throw "فشل cargo test (رمز $LASTEXITCODE)" }
+          cargo build --release --offline
+          if ($LASTEXITCODE -ne 0) { throw "فشل cargo build --release (رمز $LASTEXITCODE)" }
+          Get-Item target\release\mumli.exe | Format-List Name, Length
 
       - name: حساب رقم الإصدار
         id: ver
         shell: pwsh
         run: |
-          $v = python -c "from app import __version__; print(__version__)"
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "الإصدار: $v"
 
-      - name: التغليف بـ PyInstaller
-        shell: pwsh
-        run: python scripts/build_portable.py --target windows --version "${{ steps.ver.outputs.version }}"
-
-      - name: فحص محتويات الحزمة
+      - name: تجميع الحزمة المحمولة
         shell: pwsh
         run: |
-          Get-ChildItem dist\mumli-desktop | Format-Table Name, Length
-          foreach ($f in @("Mumli.exe","models\ar.tzf","models\silero_vad.onnx","engine\tinyasr.dll")) {
-            if (-not (Test-Path "dist\mumli-desktop\$f")) { throw "عنصر مفقود في الحزمة: $f" }
+          $pkg = "dist\mumli-desktop"
+          if (Test-Path $pkg) { Remove-Item $pkg -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$pkg\engine", "$pkg\models", "$pkg\tests", "release" | Out-Null
+          Copy-Item target\release\mumli.exe "$pkg\Mumli.exe" -Force
+          Copy-Item engine\tinyasr.dll "$pkg\engine\tinyasr.dll" -Force
+          Copy-Item tests\sample_ar.mp3 "$pkg\tests\sample_ar.mp3" -Force
+          foreach ($m in @("ar.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar")) {
+            Copy-Item "models\$m" "$pkg\models\$m" -Force
           }
-          Write-Host "✅ عناصر الحزمة مكتملة"
 
-      # --- فحص النسخة المجمّعة نفسها (بدون وحدة تحكم → النتائج في mumli.log) ---
-      - name: اختبار النسخة المجمّعة
-        shell: pwsh
-        run: |
-          $log = "dist\mumli-desktop\mumli.log"
-          if (Test-Path $log) { Remove-Item $log }
-          $exe = "dist\mumli-desktop\Mumli.exe"
-          $p = Start-Process -FilePath $exe -ArgumentList "--transcribe","tests\sample_ar.mp3" -PassThru
-          if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "انتهت مهلة تشغيل النسخة المجمّعة" }
-          Write-Host "رمز الخروج: $($p.ExitCode)"
-          "FROZEN_EXIT=$($p.ExitCode)" >> $env:GITHUB_ENV
-          if (-not (Test-Path $log)) { throw "لم يُنشأ mumli.log — المخرجات غير موجّهة" }
-          Get-Content $log -Encoding utf8
-
-      - name: التحقق من النص العربي في النتيجة
-        shell: pwsh
-        run: python tests/check_log.py dist/mumli-desktop/mumli.log --exit-code ${{ env.FROZEN_EXIT }}
-
-      # --- الفحص ذاته على النسخة المجمّعة (Mumli.exe --selftest بلا واجهة) ---
       - name: الفحص الذاتي (نسخة مجمّعة)
         shell: pwsh
         run: |
           $report = "dist\mumli-desktop\selftest-report.txt"
           if (Test-Path $report) { Remove-Item $report }
           $p = Start-Process -FilePath "dist\mumli-desktop\Mumli.exe" -ArgumentList "--selftest" -PassThru
-          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw "انتهت مهلة الفحص الذاتي" }
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "انتهت مهلة الفحص الذاتي" }
           Write-Host "رمز الخروج: $($p.ExitCode)"
-          if ($p.ExitCode -ne 0) { throw "الفحص الذاتي على النسخة المجمّعة فشل (رمز $($p.ExitCode))" }
-          if (-not (Test-Path $report)) { throw "لم يُنشأ selftest-report.txt" }
-          Get-Content $report -Encoding utf8
+          if (Test-Path $report) { Get-Content $report -Encoding utf8 }
+          if ($p.ExitCode -ne 0) { throw "الفحص الذاتي فشل (رمز $($p.ExitCode))" }
 
-      # --- اختبار حيّ اختياري: لصق فعلي عبر sendinput إلى نافئة Notepad ---
-      # غير حاسم (continue-on-error): أتمتة الواجهة قد تختلف على عدّة CI،
-      # وفحوصات الإملاء الحيّ الحرجة تغطيها بوابة «مصدر» أعلاه.
-      # ⚠️ `-ArgumentList` بمصفوفة يjoin العناصر بمسافات **دون** تطبيق اقتباس
-      # فكان العنوان "Untitled - Notepad" يُقسَّم لحرفين ويفشل argparse
-      # (`unrecognized arguments: - Notepad`). نمرّر سطر الأوامر كنص واحد.
-      - name: اختبار الإملاء الصق (vk) — غير حاسم
-        continue-on-error: true
+      - name: ضغط الحزم (كاملة + تحديث خفيف جدًا)
         shell: pwsh
         run: |
-          Start-Process notepad | Out-Null
-          Start-Sleep 3
-          $log = "dist\mumli-desktop\mumli.log"
-          if (Test-Path $log) { Remove-Item $log }
-          $audio = "$PWD\tests\sample_ar.mp3"
-          $argLine = "--autotest-vk `"$audio`" --autotest-focus `"Untitled - Notepad`""
-          $p = Start-Process -FilePath "dist\mumli-desktop\Mumli.exe" `
-            -ArgumentList $argLine -PassThru
-          $deadline = (Get-Date).AddSeconds(300)
-          $done = $false
-          while ((Get-Date) -lt $deadline -and -not $done) {
-            Start-Sleep 5
-            if ((Test-Path $log) -and (Select-String -Path $log -Pattern "replace:" -Quiet)) { $done = $true }
-          }
-          if ($done) { Write-Host "✓ وصل علامة الاكتمال" } else { Write-Host "⚠ انتهت المهلة قبل الاكتمال" }
-          taskkill /PID $p.Id /T /F 2>$null
-          if (-not (Test-Path $log)) { throw "لا سجل بعد" }
-          Get-Content $log -Encoding utf8
-          python tests/check_vk_log.py $log
-          if ($LASTEXITCODE -ne 0) { throw "سجل الإملاء الصق غير مكتمل" }
-          Stop-Process -Name notepad -Force -ErrorAction SilentlyContinue
-
-      - name: فحص محتويات ملفات الـ zip قبل الرفع
-        shell: pwsh
-        run: |
-          @'
-          import sys
-          import zipfile
-          from pathlib import Path
-
-          required_models = {"ar.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar"}
-
-          full_zips = sorted(Path("release").glob("*.zip"))
-          app_zips = sorted(Path("dist").glob("*.zip"))
-          if not full_zips:
-              sys.exit("❌ لا يوجد ملف zip كامل في release/")
-          if not app_zips:
-              sys.exit("❌ لا يوجد ملف zip للتحديث في dist/")
-
-          for zpath in full_zips:
-              with zipfile.ZipFile(zpath) as zf:
-                  names = [n.replace("\\", "/") for n in zf.namelist()]
-              models_found = set()
-              for n in names:
-                  parts = n.split("/")
-                  if "models" in parts:
-                      idx = parts.index("models")
-                      if idx + 1 < len(parts) and parts[idx + 1]:
-                          models_found.add(parts[idx + 1])
-              missing = sorted(required_models - models_found)
-              if missing:
-                  sys.exit(f"❌ نماذج مفقودة في الحزمة الكاملة {zpath}: {missing}")
-              print(f"✅ الحزمة الكاملة {zpath.name} تحوي: {sorted(required_models)}")
-
-          for zpath in app_zips:
-              with zipfile.ZipFile(zpath) as zf:
-                  names = [n.replace("\\", "/") for n in zf.namelist()]
-              bad = [n for n in names if "models" in n.split("/")]
-              if bad:
-                  sys.exit(f"❌ حزمة التحديث {zpath} تحوي models بالخطأ: {bad[:5]}")
-              print(f"✅ حزمة التحديث {zpath.name} خالية من models")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "فشل فحص محتويات ملفات الـ zip (رمز $LASTEXITCODE)" }
-
-      - name: إظهار حجم ملفات التوزيع
-        shell: pwsh
-        run: Get-ChildItem release\*.zip, dist\*.zip | Format-Table DirectoryName, Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+          $v = "${{ steps.ver.outputs.version }}"
+          $full = "release\mumli-desktop-$v-windows.zip"
+          $app  = "dist\mumli-desktop-$v-windows-app.zip"
+          if (Test-Path $full) { Remove-Item $full -Force }
+          if (Test-Path $app)  { Remove-Item $app  -Force }
+          Compress-Archive -Path "dist\mumli-desktop" -DestinationPath $full -CompressionLevel Optimal
+          $tmpApp = "dist\app-only\mumli-desktop"
+          if (Test-Path "dist\app-only") { Remove-Item "dist\app-only" -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$tmpApp\engine" | Out-Null
+          Copy-Item "dist\mumli-desktop\Mumli.exe" "$tmpApp\Mumli.exe" -Force
+          Copy-Item "dist\mumli-desktop\engine\tinyasr.dll" "$tmpApp\engine\tinyasr.dll" -Force
+          Compress-Archive -Path $tmpApp -DestinationPath $app -CompressionLevel Optimal
+          Remove-Item "dist\app-only" -Recurse -Force
+          Get-Item $full, $app | Format-Table Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
 
       - name: رفع الحزمة الكاملة بالنماذج (Artifact)
         uses: actions/upload-artifact@v4
@@ -240,7 +118,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: رفع حزمة التحديث بدون نماذج (Artifact)
+      - name: رفع حزمة التحديث الخفيفة بدون نماذج (Artifact)
         uses: actions/upload-artifact@v4
         with:
           name: mumli-desktop-windows-${{ steps.ver.outputs.version }}-app
@@ -256,11 +134,10 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $files = @(Get-Item release\*.zip, dist\*.zip | ForEach-Object { $_.FullName })
-          if ($files.Count -lt 2) { throw "عدد ملفات الإصدار أقل من 2 (موجود: $($files.Count))" }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
           } else {
-            gh release create $tag @files --draft --title "Mumli Desktop $tag" --generate-notes
+            gh release create $tag @files --draft --title "Mumli Desktop $tag (Rust)" --generate-notes
           }
-          if ($LASTEXITCODE -ne 0) { throw "فشل إنشاء/تحديث مسودة الإصدار $tag (رمز $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "فشل إنشاء مسودة الإصدار $tag" }

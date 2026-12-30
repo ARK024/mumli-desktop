@@ -1,0 +1,617 @@
+//! موجّه الأوامر الصوتية (إملاء · أوامر · كود) — بدون أي أقفال متداخلة (لا deadlock أبدًا).
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::commands::{self, normalize};
+use crate::config::Settings;
+use crate::formatters;
+use crate::grammar::{self, GrammarAction, GrammarKind};
+use crate::spacing::SmartSpacer;
+use crate::storage::{self, append_note, expand_placeholders};
+use crate::talon_rules::RuleRegistry;
+use crate::user_commands::{self, UserCmd};
+use crate::win32;
+
+#[derive(Debug, Clone)]
+pub enum RouterSideEffect {
+    SetMode(&'static str),
+    SetLang(&'static str),
+    StopDictation,
+    Notify(String, String),
+}
+
+struct PendingCmd {
+    due: Instant,
+    text: String,
+    run: Box<dyn FnOnce(&mut Router) -> Option<RouterSideEffect> + Send>,
+}
+
+pub struct Router {
+    pub mode: String,
+    pub lang: String,
+    pub sleeping: bool,
+    pub spacer: SmartSpacer,
+    pub typed_chars: usize,
+    pub typed_text: String,
+    pub last_written_len: usize,
+    pub cmd_buf: String,
+    pub fmt_pending: Option<(&'static str, Instant)>,
+    pub notes_dir: PathBuf,
+    pub rules: RuleRegistry,
+    pub user_cmds: Vec<UserCmd>,
+    pub snippets: Vec<(String, String)>,
+    pub autofix: Vec<(String, String)>,
+    last_chord: Option<Vec<String>>,
+    last_scroll: Option<i32>,
+    pending: Option<PendingCmd>,
+}
+
+impl Router {
+    pub fn new(settings: &Settings, notes_dir: PathBuf) -> Self {
+        let mut rules = RuleRegistry::new(notes_dir.join("commands"));
+        rules.reload(true);
+        Self {
+            mode: settings.mode.clone(),
+            lang: settings.lang.clone(),
+            sleeping: false,
+            spacer: SmartSpacer::default(),
+            typed_chars: 0,
+            typed_text: String::new(),
+            last_written_len: 0,
+            cmd_buf: String::new(),
+            fmt_pending: None,
+            notes_dir,
+            rules,
+            user_cmds: user_commands::parse_user_commands(&settings.user_commands),
+            snippets: storage::parse_snippets(&settings.snippets),
+            autofix: storage::parse_replacements(&settings.autofix),
+            last_chord: None,
+            last_scroll: None,
+            pending: None,
+        }
+    }
+
+    pub fn reset_session(&mut self) {
+        self.sleeping = false;
+        self.spacer.reset();
+        self.typed_chars = 0;
+        self.typed_text.clear();
+        self.last_written_len = 0;
+        self.cmd_buf.clear();
+        self.fmt_pending = None;
+        self.pending = None;
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.fmt_pending = None;
+    }
+
+    /// يُستدعى دوريًا (كل ~50ms) لتنفيذ أي أمر معلّق انتهت نافذة الـ 400ms له.
+    pub fn tick(&mut self) -> Option<RouterSideEffect> {
+        let due = self.pending.as_ref().map(|p| p.due)?;
+        if Instant::now() < due {
+            return None;
+        }
+        let pending = self.pending.take()?;
+        (pending.run)(self)
+    }
+
+    fn arm_pending(
+        &mut self,
+        text: &str,
+        run: impl FnOnce(&mut Router) -> Option<RouterSideEffect> + Send + 'static,
+    ) {
+        self.pending = Some(PendingCmd {
+            due: Instant::now() + Duration::from_millis(400),
+            text: text.to_string(),
+            run: Box::new(run),
+        });
+    }
+
+    fn flush_pending_as_text(&mut self) {
+        if let Some(p) = self.pending.take()
+            && !p.text.is_empty()
+        {
+            self.write_text(&p.text);
+        }
+    }
+
+    pub fn write_text(&mut self, text: &str) {
+        let fixed = if self.autofix.is_empty() {
+            text.to_string()
+        } else {
+            storage::apply_replacements(text, &self.autofix)
+        };
+        let out = self.spacer.format_chunk(&fixed);
+        if out.is_empty() {
+            return;
+        }
+        if win32::type_text(&out) {
+            self.typed_chars += out.chars().count();
+            self.typed_text.push_str(&out);
+            self.last_written_len = out.chars().count();
+            println!("[vk] كُتب ({}): {}", self.typed_chars, out.trim());
+        } else {
+            eprintln!("[vk] فشلت الكتابة: {}", out.trim());
+        }
+    }
+
+    fn run_actions(&mut self, actions: &[String]) {
+        for act in actions {
+            if let Some(spec) = act.strip_prefix('@') {
+                let keys: Vec<String> = spec
+                    .split('+')
+                    .filter(|k| !k.is_empty())
+                    .map(|k| k.to_string())
+                    .collect();
+                win32::send_chord(&keys);
+                if keys.as_slice() == ["space"] {
+                    self.spacer.note_space();
+                    self.typed_chars += 1;
+                    self.typed_text.push(' ');
+                    self.last_written_len = 1;
+                } else if keys.as_slice() == ["enter"] {
+                    self.spacer.note_newline();
+                }
+                self.last_chord = Some(keys);
+            } else {
+                self.write_text(act);
+            }
+        }
+    }
+
+    fn exec_grammar(&mut self, act: &GrammarAction) -> bool {
+        match act.kind {
+            GrammarKind::Spell => {
+                if win32::type_text(&act.text) {
+                    self.last_written_len = act.text.chars().count();
+                    self.typed_chars += self.last_written_len;
+                    self.typed_text.push_str(&act.text);
+                    self.spacer.last_char = act.text.chars().last();
+                    return true;
+                }
+                false
+            }
+            GrammarKind::RepeatLast => {
+                if let Some(keys) = self.last_chord.clone() {
+                    for _ in 0..act.count {
+                        win32::send_chord(&keys);
+                    }
+                    return true;
+                }
+                if let Some(step) = self.last_scroll {
+                    for _ in 0..act.count {
+                        win32::scroll(step);
+                    }
+                    return true;
+                }
+                false
+            }
+            GrammarKind::Scroll => {
+                let step = if act.keys.first().map(String::as_str) == Some("down") {
+                    -5
+                } else {
+                    5
+                };
+                for _ in 0..act.count {
+                    win32::scroll(step);
+                }
+                self.last_scroll = Some(step);
+                self.last_chord = None;
+                true
+            }
+            GrammarKind::Chord => {
+                for _ in 0..act.count {
+                    win32::send_chord(&act.keys);
+                }
+                if act.keys.as_slice() == ["enter"] {
+                    self.spacer.note_newline();
+                } else if act.keys.as_slice() == ["space"] {
+                    self.spacer.note_space();
+                    self.typed_chars += 1;
+                    self.typed_text.push(' ');
+                }
+                self.last_chord = Some(act.keys.clone());
+                self.last_scroll = None;
+                true
+            }
+        }
+    }
+
+    fn handle_sleep_wake(&mut self, text: &str) -> Option<RouterSideEffect> {
+        let norm = normalize(text);
+        if self.sleeping {
+            if matches!(norm.as_str(), "اصحي" | "استيقظ" | "ارجع" | "كمل" | "استانف" | "صحيني") {
+                self.sleeping = false;
+                return Some(RouterSideEffect::Notify("استيقظ مُملي".into(), "عاد للكتابة".into()));
+            }
+            if matches!(norm.as_str(), "ايقاف" | "وقف الاملاء" | "ايقاف الاملاء") {
+                self.sleeping = false;
+                return Some(RouterSideEffect::StopDictation);
+            }
+            // نائم: ابتلع الكلام
+            return Some(RouterSideEffect::Notify(String::new(), String::new()));
+        }
+        if matches!(norm.as_str(), "نام" | "وضع النوم" | "اسكت" | "توقف مؤقت" | "نوم") {
+            self.sleeping = true;
+            self.cancel_pending();
+            return Some(RouterSideEffect::Notify("وضع النوم".into(), "قل «اصحى» للعودة".into()));
+        }
+        None
+    }
+
+    fn handle_mouse_and_system(&mut self, text: &str, allow_suffix: bool) -> bool {
+        let norm = normalize(text);
+        let hit = |phrases: &[&str]| -> bool {
+            phrases.iter().any(|p| norm == *p || (allow_suffix && norm.ends_with(&format!(" {}", p))))
+        };
+
+        if hit(&["دبل كليك", "اضغط مرتين", "نقر مزدوج"]) {
+            win32::click(false, true);
+            return true;
+        }
+        if hit(&["كليك يمين", "اضغط يمين", "نقر يمين"]) {
+            win32::click(true, false);
+            return true;
+        }
+        if hit(&["اضغط", "كليك"]) {
+            win32::click(false, false);
+            return true;
+        }
+        if hit(&["انزل", "اسكرول تحت", "نزل الصفحه"]) {
+            win32::scroll(-5);
+            return true;
+        }
+        if hit(&["اطلع", "اسكرول فوق", "طلع الصفحه"]) {
+            win32::scroll(5);
+            return true;
+        }
+        if hit(&["حرك يمين", "يمين شويه"]) {
+            win32::nudge(60, 0);
+            return true;
+        }
+        if hit(&["حرك يسار", "يسار شويه"]) {
+            win32::nudge(-60, 0);
+            return true;
+        }
+        if hit(&["حرك فوق", "فوق شويه"]) {
+            win32::nudge(0, -60);
+            return true;
+        }
+        if hit(&["حرك تحت", "تحت شويه"]) {
+            win32::nudge(0, 60);
+            return true;
+        }
+
+        if hit(&["امسح اخر جمله", "احذف اخر جمله", "امسح الجمله"]) && self.last_written_len > 0 {
+            win32::backspace_n(self.last_written_len);
+            self.last_written_len = 0;
+            return true;
+        }
+        if hit(&["علي الصوت", "ارفع الصوت", "زود الصوت"]) {
+            for _ in 0..3 {
+                win32::send_chord(&["volup".into()]);
+            }
+            return true;
+        }
+        if hit(&["وطي الصوت", "خفض الصوت", "نزل الصوت"]) {
+            for _ in 0..3 {
+                win32::send_chord(&["voldown".into()]);
+            }
+            return true;
+        }
+        if hit(&["اكتم الصوت", "كتم الصوت", "ميوت"]) {
+            win32::send_chord(&["volmute".into()]);
+            return true;
+        }
+        if hit(&["شغل الموسيقي", "وقف الموسيقي", "بلاي"]) {
+            win32::send_chord(&["playpause".into()]);
+            return true;
+        }
+        if hit(&["لقطه شاشه", "صور الشاشه", "سكرين شوت"]) {
+            win32::send_chord(&["win".into(), "shift".into(), "s".into()]);
+            return true;
+        }
+        if hit(&["سطح المكتب", "صغر الكل", "اخفي النوافذ"]) {
+            win32::send_chord(&["win".into(), "d".into()]);
+            return true;
+        }
+        if hit(&["اقفل الشاشه", "قفل الشاشه", "قفل الجهاز"]) {
+            self.arm_pending(text, |_r| {
+                win32::lock_screen();
+                None
+            });
+            return true;
+        }
+        if hit(&["اقفل النافذه", "اغلق النافذه", "اقفل البرنامج"]) {
+            self.arm_pending(text, |_r| {
+                win32::send_chord(&["alt".into(), "f4".into()]);
+                None
+            });
+            return true;
+        }
+        if let Some(note_body) = tail_after_prefix(text, &norm, &["سجل ملاحظه ", "اكتب ملاحظه ", "ملاحظه جديده "]) {
+            append_note(&self.notes_dir, &note_body);
+            return true;
+        }
+        if let Some(q) = tail_after_prefix(text, &norm, &["ابحث في جوجل عن ", "دور في جوجل علي ", "جوجل "]) {
+            let url = format!("https://www.google.com/search?q={}", crate::talon_rules::url_encode(&q));
+            user_commands::open_url(&url);
+            return true;
+        }
+        if let Some(q) = tail_after_prefix(text, &norm, &["ترجم ", "ترجملي "]) {
+            let url = format!(
+                "https://translate.google.com/?sl=auto&tl=ar&text={}",
+                crate::talon_rules::url_encode(&q)
+            );
+            user_commands::open_url(&url);
+            return true;
+        }
+        if hit(&["تاريخ اليوم", "التاريخ"]) {
+            let (d, _, _, _, _, _, _) = storage::local_stamp();
+            self.write_text(&d);
+            return true;
+        }
+        if hit(&["الساعه كام", "الوقت"]) {
+            let (_, t, _, _, _, _, _) = storage::local_stamp();
+            self.write_text(&t);
+            return true;
+        }
+        if hit(&["يوم ايه النهارده", "النهارده يوم ايه", "يوم الاسبوع"]) {
+            let (_, _, _, _, _, _, w) = storage::local_stamp();
+            self.write_text(w);
+            return true;
+        }
+        if let Some(chain) = grammar::resolve_chain(text) {
+            for a in &chain {
+                self.exec_grammar(a);
+            }
+            return true;
+        }
+        if let Some(act) = grammar::match_grammar(text) {
+            return self.exec_grammar(&act);
+        }
+        false
+    }
+
+    pub fn handle_text(&mut self, text: &str, window_title: &str) -> Option<RouterSideEffect> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(eff) = self.handle_sleep_wake(clean) {
+            if eff_is_noop(&eff) {
+                return None;
+            }
+            return Some(eff);
+        }
+
+        match self.mode.as_str() {
+            "command" => self.dispatch_command(clean, window_title),
+            "code" => self.dispatch_code(clean, window_title),
+            _ => self.dispatch_dictate(clean, window_title),
+        }
+    }
+
+    fn dispatch_command(&mut self, text: &str, title: &str) -> Option<RouterSideEffect> {
+        let combined = trim_words(&format!("{} {}", self.cmd_buf, text), 8);
+        self.cmd_buf = combined.clone();
+
+        if self.handle_mouse_and_system(&combined, true) {
+            self.cmd_buf.clear();
+            return None;
+        }
+        if let Some(meta) = commands::match_meta(&combined, "command") {
+            self.cmd_buf.clear();
+            let (k, v) = (meta.kind, meta.value);
+            self.arm_pending("", move |_r| meta_effect(k, v));
+            return None;
+        }
+        if let Some((_lbl, acts, _src)) =
+            self.rules
+                .match_rule(&combined, title, &self.mode, &self.lang, true, None)
+        {
+            self.cmd_buf.clear();
+            let nd = self.notes_dir.clone();
+            self.arm_pending("", move |_r| {
+                user_commands::execute_user_actions(&acts, None, &nd);
+                None
+            });
+            return None;
+        }
+        if let Some((_k, acts)) =
+            user_commands::match_user_command(&combined, &self.user_cmds, true, title)
+        {
+            let acts = acts.to_vec();
+            let nd = self.notes_dir.clone();
+            self.cmd_buf.clear();
+            self.arm_pending("", move |_r| {
+                user_commands::execute_user_actions(&acts, None, &nd);
+                None
+            });
+            return None;
+        }
+        if let Some((_p, _lbl, acts)) = user_commands::match_app_command(&combined, title, true) {
+            let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
+            self.cmd_buf.clear();
+            self.arm_pending("", move |r| {
+                r.run_actions(&acts);
+                None
+            });
+            return None;
+        }
+        if let Some((_lbl, acts)) = commands::match_cmd(&combined, "command") {
+            let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
+            self.cmd_buf.clear();
+            self.arm_pending("", move |r| {
+                r.run_actions(&acts);
+                None
+            });
+        }
+        None
+    }
+
+    fn dispatch_code(&mut self, text: &str, title: &str) -> Option<RouterSideEffect> {
+        self.flush_pending_as_text();
+
+        if let Some(meta) = commands::match_meta(text, "code") {
+            let (k, v) = (meta.kind, meta.value);
+            self.arm_pending(text, move |_r| meta_effect(k, v));
+            return None;
+        }
+        if let Some((_lbl, acts, _src)) =
+            self.rules
+                .match_rule(text, title, &self.mode, &self.lang, false, None)
+        {
+            let nd = self.notes_dir.clone();
+            self.arm_pending(text, move |r| {
+                let mut wf = |s: &str| r.write_text(s);
+                user_commands::execute_user_actions(&acts, Some(&mut wf), &nd);
+                None
+            });
+            return None;
+        }
+        if let Some((_k, acts)) =
+            user_commands::match_user_command(text, &self.user_cmds, false, title)
+        {
+            let acts = acts.to_vec();
+            let nd = self.notes_dir.clone();
+            self.arm_pending(text, move |r| {
+                let mut wf = |s: &str| r.write_text(s);
+                user_commands::execute_user_actions(&acts, Some(&mut wf), &nd);
+                None
+            });
+            return None;
+        }
+        if let Some((_fmt, out)) = formatters::match_inline_fmt(text) {
+            self.fmt_pending = None;
+            self.write_text(&out);
+            return None;
+        }
+        if let Some(name) = formatters::match_fmt(text) {
+            self.fmt_pending = Some((name, Instant::now() + Duration::from_secs(3)));
+            return None;
+        }
+        if let Some((name, until)) = self.fmt_pending.take()
+            && Instant::now() <= until
+        {
+            let out = formatters::apply(name, text);
+            self.write_text(&out);
+            return None;
+        }
+        if let Some((_lbl, acts)) = commands::match_cmd(text, "code") {
+            let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
+            self.arm_pending(text, move |r| {
+                r.run_actions(&acts);
+                None
+            });
+            return None;
+        }
+        self.write_text(text);
+        None
+    }
+
+    fn dispatch_dictate(&mut self, text: &str, title: &str) -> Option<RouterSideEffect> {
+        self.flush_pending_as_text();
+
+        let norm = normalize(text);
+        if let Some((_, snip)) = self.snippets.iter().find(|(k, _)| *k == norm) {
+            let expanded = expand_placeholders(snip, None);
+            self.write_text(&expanded);
+            return None;
+        }
+        if let Some((_lbl, acts, _src)) =
+            self.rules
+                .match_rule(text, title, &self.mode, &self.lang, false, None)
+        {
+            let nd = self.notes_dir.clone();
+            self.arm_pending(text, move |r| {
+                let mut wf = |s: &str| r.write_text(s);
+                user_commands::execute_user_actions(&acts, Some(&mut wf), &nd);
+                None
+            });
+            return None;
+        }
+        if let Some((_k, acts)) =
+            user_commands::match_user_command(text, &self.user_cmds, false, title)
+        {
+            let acts = acts.to_vec();
+            let nd = self.notes_dir.clone();
+            self.arm_pending(text, move |r| {
+                let mut wf = |s: &str| r.write_text(s);
+                user_commands::execute_user_actions(&acts, Some(&mut wf), &nd);
+                None
+            });
+            return None;
+        }
+        if self.handle_mouse_and_system(text, false) {
+            return None;
+        }
+        if let Some(meta) = commands::match_meta(text, "dictate") {
+            let (k, v) = (meta.kind, meta.value);
+            self.arm_pending(text, move |_r| meta_effect(k, v));
+            return None;
+        }
+        if let Some((_lbl, acts)) = commands::match_symbol(text) {
+            let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
+            self.arm_pending(text, move |r| {
+                r.run_actions(&acts);
+                None
+            });
+            return None;
+        }
+        if let Some((_p, _lbl, acts)) = user_commands::match_app_command(text, title, false) {
+            let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
+            self.arm_pending(text, move |r| {
+                r.run_actions(&acts);
+                None
+            });
+            return None;
+        }
+        self.write_text(text);
+        None
+    }
+}
+
+fn eff_is_noop(eff: &RouterSideEffect) -> bool {
+    matches!(eff, RouterSideEffect::Notify(t, m) if t.is_empty() && m.is_empty())
+}
+
+fn meta_effect(kind: &str, value: &'static str) -> Option<RouterSideEffect> {
+    match kind {
+        "mode" => Some(RouterSideEffect::SetMode(value)),
+        "lang" => Some(RouterSideEffect::SetLang(value)),
+        "stop" => Some(RouterSideEffect::StopDictation),
+        _ => None,
+    }
+}
+
+fn trim_words(text: &str, max_words: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() > max_words {
+        words[words.len() - max_words..].join(" ")
+    } else {
+        words.join(" ")
+    }
+}
+
+fn tail_after_prefix(raw: &str, norm: &str, prefixes: &[&str]) -> Option<String> {
+    let raw_words: Vec<&str> = raw.split_whitespace().collect();
+    for p in prefixes {
+        if norm.starts_with(p) {
+            let pwc = p.split_whitespace().count();
+            if raw_words.len() > pwc {
+                let tail = raw_words[pwc..]
+                    .join(" ")
+                    .trim_matches(|c: char| ".,،؛;:!?؟".contains(c))
+                    .to_string();
+                if !tail.is_empty() {
+                    return Some(tail);
+                }
+            }
+        }
+    }
+    None
+}
