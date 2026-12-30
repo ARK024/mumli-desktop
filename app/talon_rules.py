@@ -130,6 +130,53 @@ def _split_csv(val: str) -> tuple[str, ...]:
     return tuple(x.strip().lower() for x in val.split(",") if x.strip())
 
 
+def _split_kv(line: str) -> tuple[str, str] | None:
+    """فصل عبارة الأمر عن الفعل مع دعم الأوقات (10:30) والروابط (https://)."""
+    eq_idx = line.find("=")
+    # البحث عن أول نقطتين ليستا جزءًا من وقت (10:30) أو بروتوكول (://)
+    col_idx = -1
+    for m in re.finditer(r":", line):
+        i = m.start()
+        if line[i : i + 3] == "://":
+            continue
+        if i > 0 and i + 1 < len(line) and line[i - 1].isdigit() and line[i + 1].isdigit():
+            continue
+        col_idx = i
+        break
+    if eq_idx == -1 and col_idx == -1:
+        return None
+    if eq_idx != -1 and (col_idx == -1 or eq_idx < col_idx):
+        return line[:eq_idx], line[eq_idx + 1 :]
+    return line[:col_idx], line[col_idx + 1 :]
+
+
+def split_actions(rhs: str) -> list[str]:
+    """تقسيم خطوات الأمر على `,` مع احترام الفاصلة المهرَّبة `\\,`."""
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(rhs)
+    while i < n:
+        ch = rhs[i]
+        if ch == "\\" and i + 1 < n and rhs[i + 1] in (",", "\\"):
+            buf.append(rhs[i + 1])
+            i += 2
+            continue
+        if ch == ",":
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    item = "".join(buf).strip()
+    if item:
+        parts.append(item)
+    return parts
+
+
 def _expand_alternations(phrase: str, limit: int = 16) -> list[str]:
     """توسيع البدائل `(افتح|شغل) جوجل` ← `["افتح جوجل", "شغل جوجل"]`."""
     results = [phrase]
@@ -164,10 +211,10 @@ def parse_list_text(text: str) -> dict[str, str]:
         s = raw.strip()
         if not s or s.startswith("#"):
             continue
-        sep = ":" if ":" in s else ("=" if "=" in s else "")
-        if not sep:
+        kv = _split_kv(s)
+        if kv is None:
             continue
-        k, v = s.split(sep, 1)
+        k, v = kv
         nk = normalize(k)
         val = v.strip()
         if nk and val:
@@ -214,14 +261,14 @@ def parse_rule_text(
         s = raw.strip()
         if not s or s.startswith("#"):
             continue
-        sep = ":" if ":" in s else ("=" if "=" in s else "")
-        if not sep:
+        kv = _split_kv(s)
+        if kv is None:
             if errors is not None:
                 errors.append(f"{source}:{line_no}: ناقص «:» أو «=»")
             continue
-        phrase_tpl, rhs = s.split(sep, 1)
+        phrase_tpl, rhs = kv
         phrase_tpl = phrase_tpl.strip()
-        actions = tuple(a.strip() for a in rhs.split(",") if a.strip())
+        actions = tuple(split_actions(rhs))
         if not phrase_tpl or not actions:
             if errors is not None:
                 errors.append(f"{source}:{line_no}: عبارة أو فعل فارغ")

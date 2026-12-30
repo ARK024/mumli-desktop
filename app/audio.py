@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -34,18 +36,63 @@ def load_audio(path: str | Path, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
         return _decode_with_ffmpeg(path, sample_rate)
 
 
-def _decode_with_av(path: Path, sample_rate: int) -> np.ndarray:
+def iter_audio_chunks(
+    path: str | Path,
+    sample_rate: int = SAMPLE_RATE,
+    chunk_seconds: float = 5.0,
+) -> Iterator[np.ndarray]:
+    """فكّ ترميز متدفّق بذاكرة ثابتة (~10–20MB) حتى للملفات الطويلة جدًا."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"الملف غير موجود: {path}")
+    try:
+        yield from _iter_with_av(path, sample_rate, chunk_seconds)
+    except ImportError:
+        pcm = _decode_with_ffmpeg(path, sample_rate)
+        step = max(1, int(sample_rate * chunk_seconds))
+        for i in range(0, pcm.size, step):
+            yield pcm[i:i + step]
+
+
+def _iter_with_av(
+    path: Path, sample_rate: int, chunk_seconds: float
+) -> Iterator[np.ndarray]:
     import av
 
-    parts: list[np.ndarray] = []
+    step = max(1, int(sample_rate * chunk_seconds))
+    buf: list[np.ndarray] = []
+    buffered = 0
+    emitted = False
     with av.open(str(path)) as container:
+        if not container.streams.audio:
+            raise ValueError(f"الملف لا يحتوي على مسار صوتي: {path.name}")
         resampler = av.AudioResampler(format="fltp", layout="mono", rate=sample_rate)
         for frame in container.decode(audio=0):
             for out in resampler.resample(frame):
-                parts.append(_frame_array(out))
-        for out in resampler.resample(None):  # تفريغ المُرحّم
-            parts.append(_frame_array(out))
+                arr = _frame_array(out)
+                if arr.size:
+                    buf.append(arr)
+                    buffered += arr.size
+                    if buffered >= step:
+                        merged = np.concatenate(buf).astype(np.float32, copy=False)
+                        buf.clear()
+                        buffered = 0
+                        emitted = True
+                        yield merged
+        for out in resampler.resample(None):
+            arr = _frame_array(out)
+            if arr.size:
+                buf.append(arr)
+                buffered += arr.size
+    if buf:
+        emitted = True
+        yield np.concatenate(buf).astype(np.float32, copy=False)
+    if not emitted:
+        raise ValueError(f"لا يوجد صوت قابل للفك في: {path.name}")
 
+
+def _decode_with_av(path: Path, sample_rate: int) -> np.ndarray:
+    parts = list(_iter_with_av(path, sample_rate, chunk_seconds=30.0))
     if not parts:
         raise ValueError(f"لا يوجد صوت قابل للفك في: {path.name}")
     return np.concatenate(parts).astype(np.float32, copy=False)
@@ -67,15 +114,20 @@ def _decode_with_ffmpeg(path: Path, sample_rate: int) -> np.ndarray:
         raise RuntimeError(
             "لا يمكن قراءة الملف الصوتي: مكتبة PyAV غير مثبتة وffmpeg غير موجود."
         )
+    kw: dict = {"capture_output": True}
+    if sys.platform.startswith("win"):
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     proc = subprocess.run(
         [
             "ffmpeg", "-v", "error", "-i", str(path),
             "-f", "f32le", "-acodec", "pcm_f32le",
             "-ac", "1", "-ar", str(sample_rate), "-",
         ],
-        capture_output=True,
-        check=True,
+        **kw,
     )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"فشل فك الترميز بـ ffmpeg: {err or path.name}")
     return np.frombuffer(proc.stdout, dtype=np.float32)
 
 

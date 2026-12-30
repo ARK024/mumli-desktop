@@ -345,10 +345,10 @@ def resolve_chain(heard: str) -> list[GrammarAction] | None:
         if act is not None:
             actions.append(act)
             continue
-        # fallback للجداول الثابتة الشائعة داخل السلسلة (مثل: انسخ ثم الصق)
+        # fallback للجداول الثابتة (رموز الإملاء ثم أوامر وضع الأوامر) داخل السلسلة
         from app import commands
 
-        hit = commands.match_symbol(p)
+        hit = commands.match_symbol(p) or commands.match(p, mode="command")
         if hit is not None:
             label, raw_acts = hit
             if len(raw_acts) == 1 and raw_acts[0].startswith("@"):

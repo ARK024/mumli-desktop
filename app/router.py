@@ -145,34 +145,57 @@ def handle_sleep_wake(api: Any, text: str) -> bool:
     return False
 
 
+def _trim_words(text: str, max_words: int = 8) -> str:
+    """القصّ على حدود الكلمات فقط (يمنع بتر أول كلمة عربية في منتصفها)."""
+    words = (text or "").strip().split()
+    return " ".join(words[-max_words:]) if len(words) > max_words else " ".join(words)
+
+
 def _exec_grammar_action(api: Any, act: grammar.GrammarAction) -> bool:
-    if act.kind == "spell":
-        sendinput.type_text(act.text)
-        api._last_written_len = len(act.text)
-        return True
-    if act.kind == "repeat_last":
-        if api._last_action is None:
-            return False
-        for _ in range(act.count):
-            api._last_action()
-        return True
-    if act.kind == "scroll":
-        step = -5 if act.keys == ("down",) else 5
-        for _ in range(act.count):
-            mouse.scroll(step)
-        api._last_action = lambda st=step: mouse.scroll(st)
-        return True
-    if act.kind == "chord" and act.keys:
-        keys = list(act.keys)
-        for _ in range(act.count):
-            sendinput.send_chord(keys)
-        if keys == ["enter"]:
-            api._spacer.note_newline()
-        elif keys == ["space"]:
-            api._spacer.note_space()
-        api._last_action = lambda k=keys: sendinput.send_chord(k)
-        return True
-    return False
+    lock = getattr(api, "_write_lock", None)
+
+    def _do() -> bool:
+        if act.kind == "spell":
+            ok = sendinput.type_text(act.text)
+            if ok:
+                api._last_written_len = len(act.text)
+                if hasattr(api, "_typed"):
+                    api._typed += len(act.text)
+                if hasattr(api, "_typed_text"):
+                    api._typed_text += act.text
+            return ok
+        if act.kind == "repeat_last":
+            if api._last_action is None:
+                return False
+            for _ in range(act.count):
+                api._last_action()
+            return True
+        if act.kind == "scroll":
+            step = -5 if act.keys == ("down",) else 5
+            for _ in range(act.count):
+                mouse.scroll(step)
+            api._last_action = lambda st=step: mouse.scroll(st)
+            return True
+        if act.kind == "chord" and act.keys:
+            keys = list(act.keys)
+            for _ in range(act.count):
+                sendinput.send_chord(keys)
+            if keys == ["enter"]:
+                api._spacer.note_newline()
+            elif keys == ["space"]:
+                api._spacer.note_space()
+                if hasattr(api, "_typed"):
+                    api._typed += 1
+                if hasattr(api, "_typed_text"):
+                    api._typed_text += " "
+            api._last_action = lambda k=keys: sendinput.send_chord(k)
+            return True
+        return False
+
+    if lock is not None:
+        with lock:
+            return _do()
+    return _do()
 
 
 def handle_system_and_smart(api: Any, text: str, allow_suffix: bool = False) -> bool:
@@ -236,8 +259,15 @@ def handle_system_and_smart(api: Any, text: str, allow_suffix: bool = False) -> 
         api._flash_cmd("🖥 سطح المكتب")
         return True
     if _hit(("اقفل الشاشه", "قفل الشاشه", "قفل الجهاز")):
-        sendinput.lock_screen()
-        api._flash_cmd("🔒 قفل الشاشة")
+        def _lock() -> None:
+            sendinput.lock_screen()
+            api._flash_cmd("🔒 قفل الشاشة")
+
+        if not allow_suffix and hasattr(api, "_arm_pending"):
+            api._cmd_pending = text
+            api._arm_pending("🔒 قفل الشاشة", _lock)
+        else:
+            _lock()
         return True
     if _hit(("التطبيق الاخر", "بدل التطبيق", "البرنامج التاني")):
         def _act() -> None:
@@ -264,8 +294,14 @@ def handle_system_and_smart(api: Any, text: str, allow_suffix: bool = False) -> 
     }
     for phrases, (keys, lbl) in win_map.items():
         if _hit(phrases):
-            sendinput.send_chord(keys)
-            api._flash_cmd(lbl)
+            if keys == ["alt", "f4"] and not allow_suffix and hasattr(api, "_arm_pending"):
+                api._cmd_pending = text
+                api._arm_pending(lbl, lambda k=keys, l=lbl: (
+                    sendinput.send_chord(k), api._flash_cmd(l)
+                ))
+            else:
+                sendinput.send_chord(keys)
+                api._flash_cmd(lbl)
             return True
 
     # --- بحث صوتي مباشر: «دور على ...» ---
@@ -344,23 +380,33 @@ def handle_system_and_smart(api: Any, text: str, allow_suffix: bool = False) -> 
         "حطها بين تنصيص": ('"', '"'),
         "بين معقوفين": ("[", "]"),
     }
+    def _apply_sel(fn: Any, ok_label: str) -> bool:
+        ok = system_actions.transform_selection(fn)
+        api._flash_cmd(ok_label if ok else "⚠ لم يُحدَّد نص")
+        return True
+
     if norm in wrap_map:
         pre, post = wrap_map[norm]
-        system_actions.transform_selection(lambda s, a=pre, b=post: f"{a}{s}{b}")
-        api._flash_cmd(f"{pre}…{post}")
-        return True
+        return _apply_sel(lambda s, a=pre, b=post: f"{a}{s}{b}", f"{pre}…{post}")
     if _hit(("كله كابيتال", "حروف كبيره", "كابيتال")):
-        system_actions.transform_selection(str.upper)
-        api._flash_cmd("AA حروف كبيرة")
-        return True
+        return _apply_sel(str.upper, "AA حروف كبيرة")
     if _hit(("كله صغير", "حروف صغيره")):
-        system_actions.transform_selection(str.lower)
-        api._flash_cmd("aa حروف صغيرة")
-        return True
+        return _apply_sel(str.lower, "aa حروف صغيرة")
     if _hit(("شيل المسافات", "امسح المسافات")):
-        system_actions.transform_selection(lambda s: s.replace(" ", ""))
-        api._flash_cmd("⎵ بلا مسافات")
-        return True
+        return _apply_sel(lambda s: s.replace(" ", ""), "⎵ بلا مسافات")
+    if _hit(("نسق النص", "اعد تنسيق النص", "اعاده تنسيق النص", "رتب النص",
+             "نظف النص", "تنسيق النص", "حسن التنسيق")):
+        from app import spacing
+
+        return _apply_sel(lambda s: spacing.reformat_text(s, "clean"), "✨ إعادة تنسيق")
+    if _hit(("قسم فقرات", "رتب فقرات", "اعمل فقرات", "فقرات")):
+        from app import spacing
+
+        return _apply_sel(lambda s: spacing.reformat_text(s, "paragraph"), "¶ تقسيم فقرات")
+    if _hit(("سطر واحد", "ضم السطور", "اجمع السطور", "دمج السطور")):
+        from app import spacing
+
+        return _apply_sel(lambda s: spacing.reformat_text(s, "single_line"), "↔ سطر واحد")
 
     # --- قراءة النص بصوت الجهاز ---
     if _hit(("اقرا ده", "اقرا النص", "اقراه")):
@@ -376,33 +422,40 @@ def handle_system_and_smart(api: Any, text: str, allow_suffix: bool = False) -> 
         ("الساعه كام", "الوقت"): ("%H:%M", "🕒"),
         ("التاريخ والوقت",): ("%Y-%m-%d %H:%M", "📅"),
     }
+    def _type_value(val: str) -> None:
+        if hasattr(api, "_write_text"):
+            from app import insert as _ins
+
+            api._write_text(val, getattr(api, "_fg", None), _ins)
+        else:
+            sendinput.type_text(val)
+            api._last_written_len = len(val)
+
     for phrases, (fmt, icon) in time_map.items():
         if _hit(phrases):
             val = time.strftime(fmt)
-            sendinput.type_text(val)
-            api._last_written_len = len(val)
+            _type_value(val)
             api._flash_cmd(f"{icon} {val}")
             return True
     if _hit(("يوم ايه النهارده", "النهارده يوم ايه", "يوم الاسبوع")):
         val = system_actions.expand_placeholders("{weekday}")
-        sendinput.type_text(val)
-        api._last_written_len = len(val)
+        _type_value(val)
         api._flash_cmd(f"📅 {val}")
         return True
 
     # --- بحث مباشر في جوجل ومواقع شائعة ---
-    for prefix in ("ابحث في جوجل عن ", "دور في جوجل علي ", "جوجل "):
-        if norm.startswith(prefix):
-            q = norm[len(prefix):].strip()
-            if q:
-                import urllib.parse
-                import webbrowser
+    g_query = _tail_after_prefix(
+        text, norm, ("ابحث في جوجل عن ", "دور في جوجل علي ", "جوجل ")
+    )
+    if g_query:
+        import urllib.parse
+        import webbrowser
 
-                webbrowser.open(
-                    "https://www.google.com/search?q=" + urllib.parse.quote_plus(q)
-                )
-                api._flash_cmd(f"🌐 {q[:20]}")
-                return True
+        webbrowser.open(
+            "https://www.google.com/search?q=" + urllib.parse.quote_plus(g_query)
+        )
+        api._flash_cmd(f"🌐 {g_query[:20]}")
+        return True
     quick_sites = {
         "افتح يوتيوب": "https://www.youtube.com",
         "افتح واتساب": "https://web.whatsapp.com",
@@ -432,18 +485,25 @@ def handle_system_and_smart(api: Any, text: str, allow_suffix: bool = False) -> 
         "اعد": (["ctrl", "y"], "↪ إعادة"),
         "سطر جديد فوق": (["ctrl", "shift", "enter"], "⬆ سطر فوق"),
     }
-    if norm in nav_map:
-        keys, lbl = nav_map[norm]
-        sendinput.send_chord(keys)
-        api._last_action = lambda k=keys: sendinput.send_chord(k)
-        api._flash_cmd(lbl)
-        return True
+    for phrase, (keys, lbl) in nav_map.items():
+        if norm == phrase or (allow_suffix and norm.endswith(" " + phrase)):
+            sendinput.send_chord(keys)
+            api._last_action = lambda k=keys: sendinput.send_chord(k)
+            api._flash_cmd(lbl)
+            return True
     if _hit(("امسح كل النص", "امسح الكل")):
-        sendinput.send_chord(["ctrl", "a"])
-        time.sleep(0.03)
-        sendinput.send_chord(["delete"])
-        api._last_written_len = 0
-        api._flash_cmd("⌫ مسح الكل")
+        def _clear_all() -> None:
+            sendinput.send_chord(["ctrl", "a"])
+            time.sleep(0.03)
+            sendinput.send_chord(["delete"])
+            api._last_written_len = 0
+            api._flash_cmd("⌫ مسح الكل")
+
+        if not allow_suffix and hasattr(api, "_arm_pending"):
+            api._cmd_pending = text
+            api._arm_pending("⌫ مسح الكل", _clear_all)
+        else:
+            _clear_all()
         return True
     if _hit(("تراجع مرتين",)):
         for _ in range(2):
@@ -490,7 +550,7 @@ def dispatch_command(api: Any, text: str, dest: Any) -> None:
     """وضع الأوامر: الماوس/الشبكة ← النوم ← النظام ← الملفات ← الخاصة ← البرنامج ← العام."""
     from app import focus, user_commands
 
-    api._cmd_buf = (api._cmd_buf + " " + text).strip()[-60:]
+    api._cmd_buf = _trim_words(api._cmd_buf + " " + text)
     src = api._cmd_buf if not api._grid.active else text
     if handle_mouse(api, src, allow_suffix=not api._grid.active):
         api._cmd_buf = ""
@@ -580,7 +640,9 @@ def dispatch_command(api: Any, text: str, dest: Any) -> None:
 
 
 def dispatch_code(api: Any, text: str, dest: Any, insert: Any) -> None:
-    """وضع الكود: صيغ فورية وذات خطوتين + أوامر إنجليزية بنافذة إلغاء 400ms."""
+    """وضع الكود: صيغ فورية وذات خطوتين + ملفات وقواعد المستخدم + أوامر إنجليزية بنافذة إلغاء."""
+    from app import focus, user_commands
+
     _flush_pending_as_text(api, dest, insert)
 
     meta = commands.match_meta(text, mode="code")
@@ -590,6 +652,51 @@ def dispatch_code(api: Any, text: str, dest: Any, insert: Any) -> None:
         print(f"[cmd] أمر نظام (كود) مطابق: {label} ← {text!r}", flush=True)
         api._arm_pending(f"🔊 {label}", lambda: api._run_meta(kind, value))
         return
+
+    # قواعد ملفات .mumli / .talon وأوامر المستخدم الخاصة تعمل في وضع الكود أيضًا
+    title = focus.get_title(dest)
+    ndir = _notes_dir(api)
+    rules = getattr(api, "_rules", None)
+    if rules is not None:
+        rhit = rules.match(
+            text,
+            window_title=title,
+            mode=getattr(api, "_mode", "code"),
+            lang=getattr(api, "current_lang", "en"),
+            allow_suffix=False,
+        )
+        if rhit is not None:
+            rlabel, ractions, rsrc = rhit
+            api._cmd_pending = text
+            print(f"[rules] ({rsrc}) (كود) مطابق: {rlabel}", flush=True)
+            api._arm_pending(
+                f"📜 {rlabel}",
+                lambda: user_commands.execute_user_actions(
+                    ractions,
+                    lambda s: api._write_text(s, dest, insert),
+                    notes_dir=ndir,
+                ),
+            )
+            return
+
+    user_cmds = getattr(api, "_user_cmds", None)
+    if user_cmds:
+        uhit = user_commands.match_user_command(
+            text, user_cmds, allow_suffix=False, window_title=title
+        )
+        if uhit is not None:
+            ukey, uactions = uhit
+            api._cmd_pending = text
+            print(f"[user-cmd] أمر خاص (كود) مطابق: {ukey} ← {text!r}", flush=True)
+            api._arm_pending(
+                f"⚡ {ukey}",
+                lambda: user_commands.execute_user_actions(
+                    uactions,
+                    lambda s: api._write_text(s, dest, insert),
+                    notes_dir=ndir,
+                ),
+            )
+            return
 
     inline = formatters.match_inline_fmt(text)
     if inline is not None:
@@ -653,12 +760,7 @@ def dispatch_dictate(api: Any, text: str, dest: Any, insert: Any) -> None:
             api._write_text(expanded, dest, insert)
             return
 
-    if handle_mouse(api, text, allow_suffix=False):
-        return
-
-    if handle_system_and_smart(api, text, allow_suffix=False):
-        return
-
+    # أولوية قواعد المستخدم وملفات .mumli فوق الأوامر المدمجة (حتى يمكن تجاوز أي أمر)
     title = focus.get_title(dest)
     ndir = _notes_dir(api)
     rhit = api._rules.match(
@@ -697,6 +799,12 @@ def dispatch_dictate(api: Any, text: str, dest: Any, insert: Any) -> None:
                 notes_dir=ndir,
             ),
         )
+        return
+
+    if handle_mouse(api, text, allow_suffix=False):
+        return
+
+    if handle_system_and_smart(api, text, allow_suffix=False):
         return
 
     meta = commands.match_meta(text, mode="dictate")

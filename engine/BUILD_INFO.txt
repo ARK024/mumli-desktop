@@ -1,0 +1,8 @@
+# معلومات بناء محرّك الصوت (tinyasr)
+upstream_repo: https://github.com/dkaraush/tinyasr
+upstream_commit: 27a9038d667b49350b529dfcadb45c210f98be75
+patch_file: patches/tinyasr-local.patch
+patch_sha256: 0a6b08656a75cfcd42c906a401bb8b881aade7b2ef8ce8799816740b88e76378
+windows_dll: engine/tinyasr.dll
+windows_dll_sha256: d6818bb67259e49dc1d676edaed1b36f3f9f59108e1194a7a31dd96740c74735
+build_cmd: cargo build --release --features c-api --target x86_64-pc-windows-gnu

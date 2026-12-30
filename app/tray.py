@@ -16,15 +16,20 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 import time
 from typing import Callable
 
+_IS_WIN = sys.platform.startswith("win")
+
 # ---------------------------------------------------------------- win32
-user32 = ctypes.windll.user32
-shell32 = ctypes.windll.shell32
-gdi32 = ctypes.windll.gdi32
-kernel32 = ctypes.windll.kernel32
+# تُحمَّل عند الاستيراد على ويندوز فقط — تبقى الوحدة قابلة للاستيراد والاختبار
+# على لينكس/ماك بلا AttributeError.
+user32 = None
+shell32 = None
+gdi32 = None
+kernel32 = None
 
 WM_USER = 0x0400
 WM_NULL = 0x0000
@@ -63,68 +68,83 @@ ID_QUIT = 111
 
 # ---------------------------------------------------------------- أعلام x64
 # (بدونها يُفسَّر كل عودة كـ c_int وتُقصّ الأوابط على 64-بت)
-user32.GetDC.argtypes = [ctypes.c_void_p]
-user32.GetDC.restype = ctypes.c_void_p
-user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-user32.FillRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-user32.FillRect.restype = ctypes.c_int
-user32.CreateIconIndirect.argtypes = [ctypes.c_void_p]
-user32.CreateIconIndirect.restype = ctypes.c_void_p
-user32.DestroyIcon.argtypes = [ctypes.c_void_p]
-user32.RegisterClassW.argtypes = [ctypes.c_void_p]
-user32.RegisterClassW.restype = ctypes.c_uint16  # ATOM
-user32.CreateWindowExW.argtypes = [
-    ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-]
-user32.CreateWindowExW.restype = ctypes.c_void_p
-user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                                ctypes.c_size_t, ctypes.c_size_t]
-user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                                  ctypes.c_size_t, ctypes.c_size_t]
-user32.DefWindowProcW.restype = ctypes.c_ssize_t
-user32.GetMessageW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                               ctypes.c_uint, ctypes.c_uint]
-user32.GetMessageW.restype = ctypes.c_int
-user32.TranslateMessage.argtypes = [ctypes.c_void_p]
-user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
-user32.DispatchMessageW.restype = ctypes.c_ssize_t
-user32.PostQuitMessage.argtypes = [ctypes.c_int]
-user32.CreatePopupMenu.restype = ctypes.c_void_p
-user32.AppendMenuW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                               ctypes.c_size_t, ctypes.c_wchar_p]
-user32.DestroyMenu.argtypes = [ctypes.c_void_p]
-user32.GetCursorPos.argtypes = [ctypes.c_void_p]
-user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                                  ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                  ctypes.c_void_p, ctypes.c_void_p]
-user32.TrackPopupMenu.restype = ctypes.c_int
-shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-shell32.Shell_NotifyIconW.restype = ctypes.c_int
-gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
-gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
-gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                                   ctypes.c_uint, ctypes.c_void_p,
-                                   ctypes.c_void_p, ctypes.c_uint32]
-gdi32.CreateDIBSection.restype = ctypes.c_void_p
-gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-gdi32.SelectObject.restype = ctypes.c_void_p
-gdi32.CreateSolidBrush.argtypes = [ctypes.c_uint32]
-gdi32.CreateSolidBrush.restype = ctypes.c_void_p
-gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32]
-gdi32.CreatePen.restype = ctypes.c_void_p
-gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                               ctypes.c_int, ctypes.c_void_p]
-gdi32.CreateBitmap.restype = ctypes.c_void_p
-gdi32.Ellipse.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-                          ctypes.c_int, ctypes.c_int]
-gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
-gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
-kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
-kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-kernel32.GetLastError.restype = ctypes.c_uint32
+_WNDPROC = None
+if _IS_WIN:
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.FillRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    user32.FillRect.restype = ctypes.c_int
+    user32.CreateIconIndirect.argtypes = [ctypes.c_void_p]
+    user32.CreateIconIndirect.restype = ctypes.c_void_p
+    user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+    user32.DestroyIcon.restype = ctypes.c_int
+    user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+    user32.RegisterClassW.restype = ctypes.c_uint16  # ATOM
+    user32.CreateWindowExW.argtypes = [
+        ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_size_t]
+    user32.PostMessageW.restype = ctypes.c_int
+    user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                      ctypes.c_size_t, ctypes.c_size_t]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.GetMessageW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_uint, ctypes.c_uint]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+    user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.CreatePopupMenu.restype = ctypes.c_void_p
+    user32.AppendMenuW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                   ctypes.c_size_t, ctypes.c_wchar_p]
+    user32.DestroyMenu.argtypes = [ctypes.c_void_p]
+    user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_int
+    user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    user32.TrackPopupMenu.restype = ctypes.c_int
+    shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    shell32.Shell_NotifyIconW.restype = ctypes.c_int
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_uint, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_uint32]
+    gdi32.CreateDIBSection.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.CreateSolidBrush.argtypes = [ctypes.c_uint32]
+    gdi32.CreateSolidBrush.restype = ctypes.c_void_p
+    gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32]
+    gdi32.CreatePen.restype = ctypes.c_void_p
+    gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_void_p]
+    gdi32.CreateBitmap.restype = ctypes.c_void_p
+    gdi32.Ellipse.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int]
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel32.GetLastError.restype = ctypes.c_uint32
+
+    _WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint,
+        ctypes.c_size_t, ctypes.c_size_t,
+    )
 
 
 class NOTIFYICONDATAW(ctypes.Structure):
@@ -209,14 +229,10 @@ class MSG(ctypes.Structure):
     ]
 
 
-_WNDPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint,
-    ctypes.c_size_t, ctypes.c_size_t,
-)
-
-
 def _make_icon(recording: bool) -> int:
     """أيقونة 32×32: دائرة زرقاء (يستمع) أو رمادية (متوقف) — حواف شفافة."""
+    if not _IS_WIN or user32 is None or gdi32 is None:
+        return 0
     w = h = 32
     hdc = user32.GetDC(0)
     bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0,
@@ -300,6 +316,8 @@ class Tray:
     # ------------------------------------------------------------ دورة الحياة
     def start(self) -> bool:
         """ينشئ النافذة المخفية وحلقة الرسائل في خيط منفصل — True عند النجاح."""
+        if not _IS_WIN:
+            return False
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="mumli-tray")
         self._thread.start()
@@ -339,12 +357,19 @@ class Tray:
             self._ready.set()
 
     def stop(self) -> None:
-        """إزالة الأيقونة وإنهاء حلقة الرسائل."""
-        hwnd = self._hwnd
+        """إزالة الأيقونة وإنهاء حلقة الرسائل وتحرير مقبض الأيقونة."""
+        if not _IS_WIN:
+            return
+        hwnd, self._hwnd = self._hwnd, None
+        th, self._thread = self._thread, None
         if hwnd:
             self._del_icon()
             user32.PostMessageW(hwnd, WM_DESTROY, 0, 0)
-        self._hwnd = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.5)
+        hicon, self._hicon = self._hicon, 0
+        if hicon:
+            user32.DestroyIcon(hicon)
 
     # ------------------------------------------------------------ الأيقونة
     def _nid(self) -> NOTIFYICONDATAW:

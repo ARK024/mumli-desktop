@@ -341,6 +341,52 @@ class Engine:
                 progress(1.0)
         return words
 
+    def transcribe_stream_segments(
+        self,
+        chunks: Iterable[np.ndarray],
+        total_seconds: float = 0.0,
+        langs: str | None = None,
+        beam: int | None = None,
+        progress: Callable[[float], None] | None = None,
+        hotwords: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """تفريغ متدفّق من مولّد عيّنات بذاكرة ثابتة إلى مقاطع مؤقّتة."""
+        beam = effective_beam(beam, hotwords=hotwords, prefer_quality=True)
+        total_samples = max(0.0, float(total_seconds) * SAMPLE_RATE)
+        seen_samples = 0
+        with self._lock:
+            f = self._lib.tinyasr_file_new(
+                ctypes.c_void_p(self._h), _c(langs), int(beam)
+            )
+            if not f:
+                raise TinyASRError("فشل إنشاء جلسة تفريغ الملف.")
+            words: list[dict[str, Any]] = []
+            try:
+                hw = _normalize_hotwords(hotwords)
+                if hw:
+                    self._lib.tinyasr_file_set_context(f, _c(hw), None, None, 0.0)
+                for chunk in chunks:
+                    pcm = _as_float32_mono(chunk)
+                    if pcm.size == 0:
+                        continue
+                    self._lib.tinyasr_file_push(f, _ptr(pcm), pcm.size)
+                    self._drain_file(f, words)
+                    seen_samples += pcm.size
+                    if progress:
+                        p = (
+                            min(0.99, seen_samples / total_samples)
+                            if total_samples > 0
+                            else min(0.99, float(self._lib.tinyasr_file_progress(f) or 0.0))
+                        )
+                        progress(p)
+                self._lib.tinyasr_file_finish(f)
+                self._drain_file(f, words)
+            finally:
+                self._lib.tinyasr_file_free(f)
+            if progress:
+                progress(1.0)
+        return group_word_segments(words)
+
     def _drain_file(self, f: ctypes.c_void_p, out: list[dict[str, Any]]) -> None:
         while True:
             ptr = self._lib.tinyasr_file_next(f)
@@ -416,6 +462,25 @@ def _normalize_hotwords(text: str | None) -> str | None:
     return "\n".join(clean) if clean else None
 
 
+def merge_hotwords(*groups: str | None, limit: int = 128) -> str | None:
+    """دمج قوائم الكلمات الخاصة والتلميحات بلا تكرار (الأولوية للأولى)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for g in groups:
+        norm = _normalize_hotwords(g)
+        if not norm:
+            continue
+        for item in norm.splitlines():
+            key = item.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+            if len(out) >= limit:
+                return "\n".join(out)
+    return "\n".join(out) if out else None
+
+
 def _ptr(pcm: np.ndarray) -> ctypes.POINTER(ctypes.c_float):
     return pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
@@ -427,7 +492,10 @@ def _events(ptr: int | None) -> list[dict[str, Any]]:
     raw = ctypes.cast(ptr, ctypes.c_char_p).value
     if not raw:
         return []
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as ex:
+        raise TinyASRError(f"استجابة JSON غير صالحة من المحرّك: {ex}") from ex
 
 
 # علامات تُدمج مع الكلمة السابقة بلا مسافة (ترقيم + لغات بلا مسافات)

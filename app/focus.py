@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,8 @@ def _user32():
     u.GetWindowLongW.restype = ctypes.c_long
     u.ShowWindow.argtypes = [HWND, ctypes.c_int]
     u.ShowWindow.restype = ctypes.c_bool
+    u.IsIconic.argtypes = [HWND]
+    u.IsIconic.restype = ctypes.c_bool
     _U = u
     return u
 
@@ -171,8 +174,24 @@ def is_shell(handle: Any) -> bool:
 
 
 def is_own(handle: Any, own_prefixes: tuple[str, ...]) -> bool:
-    """هل هذه نافئة من نوافئنا (فلا تصلح هدفًا للصق)؟"""
-    if not handle or not own_prefixes:
+    """هل هذه نافذة من نوافذ مُملي نفسه (فلا تصلح هدفًا للصق)؟
+
+    على ويندوز نقارن معرّف العملية (PID) مباشرةً — فلا يخطئ التطبيق لو فتح
+    المستخدم تبويب متصفح أو ملف وورد يبدأ اسمه بـ«مُملي» أو «إملاء».
+    """
+    if not handle:
+        return False
+    if _is_win:
+        try:
+            import ctypes
+
+            pid = ctypes.c_uint32(0)
+            _user32().GetWindowThreadProcessId(handle, ctypes.byref(pid))
+            if pid.value:
+                return int(pid.value) == os.getpid()
+        except Exception:  # noqa: BLE001
+            pass
+    if not own_prefixes:
         return False
     title = get_title(handle)
     return any(title.startswith(p) for p in own_prefixes)
@@ -227,7 +246,10 @@ def restore(handle: Any, attempts: int = 6, delay: float = 0.07) -> bool:
                 if attached:
                     u.AttachThreadInput(fg_thread, our, True)
                 try:
-                    u.ShowWindow(handle, SW_RESTORE)
+                    # نستدعي SW_RESTORE فقط إذا كانت النافذة مصغَّرة فعلًا:
+                    # استدعاؤها على نافذة مكبَّرة/مثبَّتة كان يُغيّر حجمها تلقائيًا!
+                    if u.IsIconic(handle):
+                        u.ShowWindow(handle, SW_RESTORE)
                     u.SetForegroundWindow(handle)
                 finally:
                     if attached:

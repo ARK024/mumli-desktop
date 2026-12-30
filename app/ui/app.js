@@ -19,7 +19,18 @@ if (!window.pywebview) {
   let phase = "idle";
   window.pywebview = {
     api: {
-      info: async () => ({ languages: [{ code: "ar", label: "العربية" }, { code: "en", label: "English" }] }),
+      info: async () => ({
+        languages: [{ code: "ar", label: "العربية" }, { code: "en", label: "English" }],
+        lang: "ar", dialect: "ar", mode: "dictate", speed: "fast",
+        hotkey: "ctrl+alt+m", hotkey_label: "Ctrl+Alt+M", beep: true,
+        hotwords: "", snippets: "", user_commands: "", command_entries: [],
+        autofix: "", rules_stats: { files: 0, lists: 0, rules: 0, errors: 0 },
+        autostart: false, mic: "", microphones: [],
+      }),
+      set_lang: async () => true,
+      set_mode: async (m) => ({ active: false, mode: m, committed: "", partial: "" }),
+      vk_cancel: async () => ({ active: false, committed: "", partial: "", seconds: 0 }),
+      stop_speak: async () => true,
       pick_file: async () => "/music/sample.mp3",
       transcribe: async () => {
         phase = "transcribing";
@@ -33,6 +44,7 @@ if (!window.pywebview) {
       },
       cancel: async () => true,
       copy_text: async () => true,
+      reformat_text: async (t) => (t || "").replace(/[ \t]{2,}/g, " ").trim(),
       save_text: async () => "/home/user/مُملي-نص.txt",
       save_srt: async () => "/home/user/مُملي-ترجمة.srt",
       save_vtt: async () => "/home/user/مُملي-ترجمة.vtt",
@@ -255,6 +267,22 @@ $("copy").onclick = async () => {
   flash($("copy"), ok ? "✓ تم النسخ" : "تعذّر النسخ");
 };
 
+$("reformat-file").onclick = async () => {
+  const cur = $("text").value;
+  if (!cur) return;
+  const style = $("reformat-style") ? $("reformat-style").value : "clean";
+  try {
+    const out = await api().reformat_text(cur, style);
+    if (typeof out === "string") {
+      $("text").value = out;
+      updateStats("file-stats", out);
+      flash($("reformat-file"), "✓ نُسِّق");
+    }
+  } catch (e) {
+    showError("error", "تعذّر التنسيق: " + e);
+  }
+};
+
 $("speak-file").onclick = async () => {
   const txt = $("text").value;
   if (!txt) return;
@@ -298,6 +326,16 @@ function updateStats(elId, text) {
    الحالة تُقرأ من vk_state فلا يهم أيُّ الزرَّين بدأ الجلسة. */
 let micBusy = false;
 let lastCommitted = "";
+let lastPartial = "";
+let prevActive = false;
+let livePollTimer = null;
+let livePollMs = 1200;
+
+const _SPEED_HINTS = {
+  fast: "يظهر بعد التوقف (سريع)",
+  balanced: "متوازن",
+  accurate: "لحظي كامل",
+};
 
 async function toggleLive() {
   if (micBusy) return;
@@ -325,8 +363,27 @@ function renderLive(st) {
   const micUse = $("mic-use");
   if (micUse) micUse.setAttribute("href", active ? "#i-stop" : "#i-mic");
   $("mic-label").textContent = active ? "إيقاف" : "ابدأ الإملاء";
+  const cancelBtn = $("mic-cancel");
+  if (cancelBtn) cancelBtn.hidden = !(active || st.pending);
   $("live-timer").hidden = !active;
   if (active) $("live-timer").textContent = fmtClock(st.seconds);
+
+  /* مؤشر مستوى صوت الميكروفون */
+  const meter = $("live-meter");
+  const meterFill = $("live-meter-fill");
+  if (meter && meterFill) {
+    meter.hidden = !active;
+    const pct = Math.max(0, Math.min(100, Math.round((st.level || 0) * 100)));
+    meterFill.style.width = pct + "%";
+  }
+
+  /* شارة توضح أسلوب إظهار النص حسب وضع السرعة */
+  const sh = $("live-speed-hint");
+  if (sh) {
+    const lbl = _SPEED_HINTS[st.speed || ""];
+    sh.hidden = !active || !lbl;
+    if (lbl) sh.textContent = lbl;
+  }
 
   /* الهدف والعدّاد — يظهران سواء بدأنا من هنا أو من أيقونة الـ tray */
   const tgt = $("live-target");
@@ -358,23 +415,66 @@ function renderLive(st) {
   renderSettingsMode(st.mode);
 
   const committed = st.committed || "";
-  $("live-committed").textContent = committed;
-  lastCommitted = committed;
-  $("live-partial").textContent = st.partial || "";
-  $("live-placeholder").hidden = !!(committed || st.partial);
-  updateStats("live-stats", committed + (st.partial || ""));
+  const partial = st.partial || "";
+  if (committed !== lastCommitted) {
+    $("live-committed").textContent = committed;
+    lastCommitted = committed;
+  }
+  if (partial !== lastPartial) {
+    $("live-partial").textContent = partial;
+    lastPartial = partial;
+  }
+  $("live-placeholder").hidden = !!(committed || partial);
+  updateStats("live-stats", committed + partial);
   if (st.error) showError("live-error", st.error);
+  if (prevActive && !active) refreshHistory();
+  prevActive = active;
 }
 
 $("mic").onclick = toggleLive;
+if ($("mic-cancel")) {
+  $("mic-cancel").onclick = async () => {
+    try {
+      await api().vk_cancel();
+    } catch (e) {
+      showError("live-error", "تعذّر الإلغاء: " + e);
+    }
+  };
+}
 
-/* استماع دائم للحالة — الجلسة قد بدأت من أيقونة الـ tray في أي لحظة */
+function scheduleLivePoll(active) {
+  if (document.hidden) {
+    clearTimeout(livePollTimer);
+    livePollTimer = null;
+    return;
+  }
+  livePollMs = active ? 250 : 1200;
+  clearTimeout(livePollTimer);
+  livePollTimer = setTimeout(pollLiveOnce, livePollMs);
+}
+
+async function pollLiveOnce() {
+  let active = false;
+  try {
+    const st = await api().vk_state();
+    if (st) {
+      active = !!st.active || !!st.pending;
+      renderLive(st);
+    }
+  } catch {}
+  scheduleLivePoll(active);
+}
+
+/* استماع تكيّفي للحالة — أسرع أثناء الكلام، أبطأ في الخمول، متوقف عند الإخفاء */
 whenReady(() => {
-  setInterval(async () => {
-    let st;
-    try { st = await api().vk_state(); } catch { return; }
-    renderLive(st);
-  }, 300);
+  pollLiveOnce();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) pollLiveOnce();
+    else {
+      clearTimeout(livePollTimer);
+      livePollTimer = null;
+    }
+  });
 });
 
 $("live-copy").onclick = async () => {
@@ -382,6 +482,18 @@ $("live-copy").onclick = async () => {
   if (!txt) return;
   const ok = await api().copy_text(txt);
   flash($("live-copy"), ok ? "✓ تم النسخ" : "تعذّر النسخ");
+};
+
+$("live-reformat").onclick = async () => {
+  const txt = $("live-committed").textContent + $("live-partial").textContent;
+  if (!txt) return;
+  try {
+    const out = await api().reformat_text(txt, "clean");
+    const ok = await api().copy_text(out);
+    flash($("live-reformat"), ok ? "✓ نُسِّق ونُسخ" : "تعذّر النسخ");
+  } catch (e) {
+    showError("live-error", "تعذّر التنسيق: " + e);
+  }
 };
 
 $("live-speak").onclick = async () => {
@@ -394,9 +506,11 @@ $("live-speak").onclick = async () => {
 $("live-clear").onclick = async () => {
   await api().live_clear();
   lastCommitted = "";
+  lastPartial = "";
   $("live-committed").textContent = "";
   $("live-partial").textContent = "";
   $("live-placeholder").hidden = false;
+  updateStats("live-stats", "");
 };
 
 whenReady(async () => {
@@ -425,7 +539,7 @@ whenReady(async () => {
     if (typeof info.snippets === "string") $("snippets").value = info.snippets;
     if (typeof info.user_commands === "string") {
       $("user-commands").value = info.user_commands;
-      renderQuickCommands(info.user_commands);
+      renderQuickCommands(info.user_commands, info.command_entries);
     }
     if (typeof info.autofix === "string") $("autofix").value = info.autofix;
     if (info.rules_stats) renderRulesStats(info.rules_stats);
@@ -554,11 +668,11 @@ function _parseQuickCmds(raw) {
   return out;
 }
 
-function renderQuickCommands(raw) {
+function renderQuickCommands(raw, preParsed) {
   const list = $("qc-list");
   if (!list) return;
   const text = typeof raw === "string" ? raw : ($("user-commands") ? $("user-commands").value : "");
-  const entries = _parseQuickCmds(text);
+  const entries = Array.isArray(preParsed) ? preParsed : _parseQuickCmds(text);
   list.innerHTML = "";
   if (!entries.length) {
     const empty = document.createElement("p");
@@ -710,12 +824,22 @@ $("restore-btn").onclick = async () => {
       if (typeof info.snippets === "string") $("snippets").value = info.snippets;
       if (typeof info.user_commands === "string") {
         $("user-commands").value = info.user_commands;
-        renderQuickCommands(info.user_commands);
+        renderQuickCommands(info.user_commands, info.command_entries);
       }
       if (typeof info.autofix === "string") $("autofix").value = info.autofix;
+      if (info.rules_stats) renderRulesStats(info.rules_stats);
+      if (typeof info.autostart === "boolean") renderSettingsAuto(info.autostart);
+      if ($("mic-select")) $("mic-select").value = info.mic || "";
+      if (Array.isArray(res.app_risks) && res.app_risks.length) {
+        alert("تنبيه أمان: النسخة الاحتياطية تحتوي أوامر app: غير مفعّلة تلقائيًا:\n" + res.app_risks.join("\n"));
+      }
       flash($("restore-btn"), "✓ استُرجعت");
+    } else if (res && res.error) {
+      flash($("restore-btn"), "⚠ خطأ");
     }
-  } catch {}
+  } catch {
+    flash($("restore-btn"), "⚠ فشل");
+  }
 };
 
 function renderGuide(groups) {
@@ -813,13 +937,7 @@ $("hist-clear").onclick = async () => {
   } catch {}
 };
 
-let prevActive = false;
-setInterval(() => {
-  const btn = $("mic");
-  const nowActive = !!btn && btn.classList.contains("recording");
-  if (prevActive && !nowActive) refreshHistory();
-  prevActive = nowActive;
-}, 600);
+/* (تم دمج مراقبة انتهاء الإملاء لتحديث السجل داخل renderLive فوق) */
 
 function renderSettingsSpeed(speed) {
   document.querySelectorAll(".seg-btn[data-speed]").forEach((b) => {

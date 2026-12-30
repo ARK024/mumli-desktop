@@ -298,6 +298,29 @@ textarea.hotwords-box { min-height: 86px; font-size: 14px; line-height: 1.6; }
   color: var(--muted);
   font-size: 15px;
 }
+.meter {
+  width: 68px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.meter-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--ok), var(--accent));
+  border-radius: 999px;
+  transition: width .08s linear;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
 
 .live-text { min-height: 260px; display: flex; flex-direction: column; }
 .live-output {

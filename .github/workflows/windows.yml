@@ -59,8 +59,22 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt ruff
           pip list
+
+      - name: فحص الكود والاختبارات السريعة
+        shell: pwsh
+        run: |
+          ruff check .
+          if ($LASTEXITCODE -ne 0) { throw "فشل فحص ruff (رمز $LASTEXITCODE)" }
+          python tests/test_suite.py
+          if ($LASTEXITCODE -ne 0) { throw "فشل test_suite.py (رمز $LASTEXITCODE)" }
+
+      - name: كاش النماذج (~85MB)
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: mumli-models-v1-27a9038d
 
       - name: جلب النماذج (~85MB)
         shell: pwsh
@@ -91,7 +105,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $v = "1.0.0"
+          $v = python -c "from app import __version__; print(__version__)"
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "الإصدار: $v"

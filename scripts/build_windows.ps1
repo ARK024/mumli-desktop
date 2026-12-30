@@ -1,4 +1,4 @@
-# بناء نسخة مُملي المحمولة لويندوز (Portable ZIP)
+﻿# بناء نسخة مُملي المحمولة لويندوز (Portable ZIP)
 # الاستخدام:  powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Version 1.0.0
 #
 # المتطلبات على جهازك:
@@ -59,4 +59,5 @@ if ($LASTEXITCODE -ne 0) { throw "فشل البناء" }
 
 Write-Host ""
 Write-Host "✅ تم. النسخة المحمولة في: dist\mumli-desktop" -ForegroundColor Green
-Write-Host "   ملف التوزيع: dist\mumli-desktop-$Version-windows.zip" -ForegroundColor Green
+Write-Host "   الحزمة الكاملة: release\mumli-desktop-$Version-windows.zip" -ForegroundColor Green
+Write-Host "   حزمة التحديث (بلا نماذج): dist\mumli-desktop-$Version-windows-app.zip" -ForegroundColor Green

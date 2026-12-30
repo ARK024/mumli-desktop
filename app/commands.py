@@ -74,7 +74,7 @@ COMMANDS: list[tuple[str, list[str], list[str]]] = [
     ("⬚ تحديد السطر", ["حدد السطر", "تحديد السطر"], ["@home", "@shift+end"]),
 
     # --- تنقّل (صيغ مستوحاة من core/edit في تالون) --- #
-    ("⇤ بداية السطر", ["بداية السطر", "بداية السطر"], ["@home"]),
+    ("⇤ بداية السطر", ["بداية السطر"], ["@home"]),
     ("⇥ نهاية السطر", ["نهاية السطر"], ["@end"]),
     ("⌂ بداية الملف", ["بداية الملف"], ["@ctrl+home"]),
     ("⌄ آخر الملف", ["آخر الملف"], ["@ctrl+end"]),
@@ -92,7 +92,7 @@ COMMANDS: list[tuple[str, list[str], list[str]]] = [
     ("↪ إعادة", ["اعاده", "أعد", "إعادة"], ["@ctrl+y"]),
 
     # --- رموز (تُكتب يونيكود — لا تعتمد على تخطيط لوحة المفاتيح) ---
-    ("␣ مسافة", ["مسافة"], [" "]),
+    ("␣ مسافة", ["مسافة", "سبيس", "فراغ", "مسافة واحدة"], ["@space"]),
     ('" علامة تنصيص', ["علامة تنصيص", "نصيص", "علامة اقتباس"], ['"']),
     ("· نقطة", ["نقطة"], ["."]),
     ("، فاصلة", ["فاصلة"], [","]),
@@ -142,7 +142,7 @@ CODE: list[tuple[str, list[str], list[str]]] = [
     ("$ دولار", ["dollar", "dollar sign"], ["$"]),
     ("£ إسترليني", ["pound", "pound sign"], ["£"]),
     ("€ يورو", ["euro", "euro sign"], ["€"]),
-    ("# مربع", ["hash", "pound", "number sign", "hash sign"], ["#"]),
+    ("# مربع", ["hash", "number sign", "hash sign", "pound key"], ["#"]),
     ("@ شروطة", ["at sign", "at", "at symbol"], ["@"]),
     ("؟ استفهام", ["question mark", "question"], ["?"]),
     ("! تعجب", ["exclamation", "exclamation mark", "exclamation point", "bang"], ["!"]),
@@ -152,7 +152,7 @@ CODE: list[tuple[str, list[str], list[str]]] = [
 
     # --- تحرير ومفاتيح --- #
     ("⏎ سطر جديد", ["new line", "newline", "enter", "line break"], ["@enter"]),
-    ("␣ مسافة", ["space"], [" "]),
+    ("␣ مسافة", ["space", "spacebar"], ["@space"]),
     ("⇥ تبويب", ["tab"], ["@tab"]),
     ("↩ تراجع", ["undo"], ["@ctrl+z"]),
     ("↪ إعادة", ["redo"], ["@ctrl+y"]),
@@ -221,7 +221,7 @@ SYMBOLS: list[tuple[str, list[str], list[str]]] = [
     ("| خط عمودي", ["خط عمودي"], ["|"]),
     ("# مربع", ["مربع"], ["#"]),
     ("& علامة وصل", ["علامة وصل"], ["&"]),
-    ("@ شروطة", ["اتس"], ["@"]),
+    ("@ شروطة", ["آت", "علامة آت", "ات"], ["@"]),
     ("\\ شرطة عكسية", ["شرطة عكسية"], ["\\"]),
     ("~ موجة", ["موجة"], ["~"]),
     ("< أصغر", ["أصغر"], ["<"]),
@@ -238,7 +238,7 @@ SYMBOLS: list[tuple[str, list[str], list[str]]] = [
     ("📥 لصق", ["الصق"], ["@ctrl+v"]),
     ("✂ قطع", ["قص"], ["@ctrl+x"]),
     ("⏎ سطر جديد", ["سطر جديد", "انتر", "إنتر"], ["@enter"]),
-    ("␣ مسافة", ["مسافة"], [" "]),
+    ("␣ مسافة", ["مسافة", "سبيس", "فراغ"], ["@space"]),
 ]
 
 # --- أوامر النظام: أوضاع + لغات + إيقاف (تعمل في كل الأوضاع) -------------- #
@@ -402,3 +402,39 @@ def all_aliases() -> list[str]:
 def table() -> list[dict[str, Any]]:
     """جدول الأوامر للواجهة."""
     return [{"label": l, "aliases": a} for l, a, _ in COMMANDS]
+
+
+# تلميحات سياق خفيفة لرفع دقة التقاط الأوامر في `ContextGraph` (بلا تدريب وبلا إبطاء)
+_HINT_DICTATE: tuple[str, ...] = (
+    "مسافة", "سبيس", "سطر جديد", "امسح", "امسح كلمة", "امسح آخر كلمة",
+    "امسح السطر", "امسح الكل", "تراجع", "نسق النص", "رتب النص",
+    "قسم فقرات", "سطر واحد", "فاصلة", "نقطة", "علامة استفهام",
+    "علامة تعجب", "وضع الأوامر", "وضع الكود", "إيقاف", "نام", "اصحى",
+)
+_HINT_CODE: tuple[str, ...] = (
+    "camel", "camel case", "pascal", "snake", "snake case", "constant",
+    "kebab", "dot case", "slash path", "smash", "uppercase", "lowercase",
+    "space", "newline", "enter", "tab", "undo", "redo", "copy", "paste",
+    "delete word", "delete line", "select all", "save", "find", "replace",
+    "comment", "run", "semicolon", "colon", "comma", "period", "underscore",
+    "open paren", "close paren", "open brace", "close brace", "fat arrow",
+    "backtick", "stop dictation", "dictate mode", "command mode",
+)
+
+
+def context_hints(mode: str) -> str:
+    """عبارات موجَّهة لـ `ContextGraph` حسب الوضع الحالي لتحسين الالتقاط."""
+    if mode == "code":
+        return "\n".join(_HINT_CODE)
+    if mode == "command":
+        seen: list[str] = []
+        for _lbl, aliases, _acts in COMMANDS:
+            for a in aliases[:2]:
+                if a not in seen:
+                    seen.append(a)
+        for extra in ("نسق النص", "رتب النص", "قسم فقرات", "سطر واحد",
+                      "وضع الإملاء", "وضع الكود", "إيقاف", "نام", "اصحى"):
+            if extra not in seen:
+                seen.append(extra)
+        return "\n".join(seen[:64])
+    return "\n".join(_HINT_DICTATE)

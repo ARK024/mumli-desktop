@@ -13,6 +13,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -20,6 +22,80 @@ from app.commands import normalize
 
 HISTORY_LIMIT = 20
 NOTES_FILENAME = "notes.txt"
+_SETTINGS_LOCK = threading.Lock()
+
+
+def atomic_write_json(path: Path, data: object) -> None:
+    """كتابة JSON ذرّية وآمنة (ملف مؤقت في نفس المجلد ثم os.replace)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def writable_data_dir(preferred: Path, app_name: str = "Mumli") -> Path:
+    """يستخدم مجلد البرنامج (محمول) إذا كان قابلًا للكتابة، وإلا %LOCALAPPDATA%\\Mumli."""
+    preferred = Path(preferred)
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        probe = preferred / ".mumli_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return preferred
+    except OSError:
+        if sys.platform.startswith("win"):
+            base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            if base:
+                alt = Path(base) / app_name
+                try:
+                    alt.mkdir(parents=True, exist_ok=True)
+                    return alt
+                except OSError:
+                    pass
+        else:
+            alt = Path.home() / ".local" / "share" / app_name.lower()
+            try:
+                alt.mkdir(parents=True, exist_ok=True)
+                return alt
+            except OSError:
+                pass
+        return preferred
+
+
+def load_settings(path: Path) -> dict:
+    """قراءة الإعدادات بأمان — تعود قاموسًا فارغًا عند أول تشغيل أو التلف."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 — أول تشغيل أو ملف تالف: الافتراضيات
+        return {}
+
+
+def save_settings_patch(path: Path, patch: dict) -> bool:
+    """تحديث الإعدادات بقفل وكتابة ذرّية تمنع تلف الملف أو سباق الخيوط."""
+    with _SETTINGS_LOCK:
+        try:
+            data = load_settings(path)
+            data.update(patch)
+            atomic_write_json(path, data)
+            return True
+        except Exception:  # noqa: BLE001 — مجلد غير قابل للكتابة: نتجاهل بهدوء
+            return False
 
 
 def notes_path(base_dir: Path) -> Path:
@@ -73,9 +149,7 @@ def load_history(base_dir: Path, limit: int = HISTORY_LIMIT) -> list[dict[str, s
 
 def save_history(base_dir: Path, items: list[dict[str, str]], limit: int = HISTORY_LIMIT) -> None:
     try:
-        (base_dir / "history.json").write_text(
-            json.dumps(items[:limit], ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_json(base_dir / "history.json", items[:limit])
     except Exception:  # noqa: BLE001 — مجلد غير قابل للكتابة
         pass
 
@@ -169,16 +243,31 @@ def set_autostart(enabled: bool, root_dir: Path) -> bool:
 
 
 def write_backup_json(target: Path, data: dict) -> str:
-    """حفظ نسخة احتياطية للإعدادات في ملف JSON."""
+    """حفظ نسخة احتياطية للإعدادات في ملف JSON (كتابة ذرّية)."""
     if target.suffix.lower() != ".json":
         target = target.with_suffix(".json")
     try:
-        target.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_json(target, data)
         return str(target)
     except Exception as ex:  # noqa: BLE001
         return f"خطأ: {ex}"
+
+
+def inspect_backup_risks(raw: dict) -> list[str]:
+    """فحص النسخة الاحتياطية بحثًا عن أوامر app: غير مألوفة قد تكون خطرة."""
+    risks: list[str] = []
+    uc = raw.get("user_commands")
+    if isinstance(uc, str):
+        for line in uc.splitlines():
+            st = line.strip()
+            if not st or st.startswith("#") or "=" not in st:
+                continue
+            _, rhs = st.split("=", 1)
+            for part in rhs.split(","):
+                p = part.strip()
+                if p.lower().startswith("app:"):
+                    risks.append(p[4:].strip())
+    return risks
 
 
 def read_backup_json(source: Path) -> tuple[dict | None, str]:
@@ -187,7 +276,13 @@ def read_backup_json(source: Path) -> tuple[dict | None, str]:
         raw = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return None, "ملف غير صالح."
-        return raw, ""
+        # نحتفظ بالمفاتيح المعروفة فقط ونضمن عدم تمرير أنواع شاذة
+        allowed = {
+            "lang", "dialect", "mode", "speed", "hotkey", "beep",
+            "hotwords", "snippets", "user_commands", "autofix", "mic", "seen",
+        }
+        cleaned = {k: v for k, v in raw.items() if k in allowed}
+        return cleaned, ""
     except Exception as ex:  # noqa: BLE001
         return None, str(ex)
 

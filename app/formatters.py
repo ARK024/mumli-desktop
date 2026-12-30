@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Callable
 
 from app.commands import normalize
@@ -120,14 +121,23 @@ def match_inline_fmt(heard: str) -> tuple[str, str] | None:
     norm = normalize(raw)
     if not norm:
         return None
-    raw_words = raw.split()
     for na, name, _alias in _sorted_aliases():
         if not norm.startswith(na + " "):
             continue
+        # مطابقة عدد الكلمات المُطبَّعة داخل النص الخام (تتسامح مع الفواصل/الشرطات)
         pref_wc = len(na.split())
-        if len(raw_words) <= pref_wc:
+        parts = re.findall(r"\S+", raw)
+        acc = 0
+        split_idx = 0
+        for idx, tok in enumerate(parts):
+            tok_wc = len(normalize(tok).split())
+            acc += tok_wc
+            if acc >= pref_wc:
+                split_idx = idx + 1
+                break
+        if split_idx <= 0 or split_idx >= len(parts):
             continue
-        tail = " ".join(raw_words[pref_wc:]).strip(".,،؛;:!?؟")
+        tail = " ".join(parts[split_idx:]).strip(".,،؛;:!?؟")
         if tail:
             return name, apply(name, tail)
     return None

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,9 +34,12 @@ _SAFE_APPS = {
     "الملفات": "explorer.exe",
     "paint": "mspaint.exe",
     "الرسام": "mspaint.exe",
-    "cmd": "cmd.exe",
     "code": "code",
+    "chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "firefox": "firefox.exe",
 }
+_DANGEROUS_EXTS = (".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".hta", ".msi", ".reg")
 
 # --- أوامر سياقية مخصّصة لكل برنامج (بصيغة تالون) ----------------------- #
 # (كلمات مفتاحية في عنوان النافذة، [(الاسم المعروض، [الصيغ]، [الإجراءات])])
@@ -227,13 +231,20 @@ APP_PROFILES: list[tuple[str, tuple[str, ...], list[tuple[str, list[str], list[s
 ]
 
 
+def _keyword_in_title(kw: str, title_low: str) -> bool:
+    """مطابقة دقيقة لكلمات التطبيق الإنجليزية القصيرة (تمنع Barcode/Password/Stylesheets)."""
+    if kw.isascii() and kw.replace(" ", "").isalpha() and len(kw) <= 6 and " " not in kw:
+        return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", title_low) is not None
+    return kw in title_low
+
+
 def detect_profile(window_title: str) -> tuple[str, list[tuple[str, list[str], list[str]]]] | None:
     """تحديد حزمة الأوامر المناسبة حسب عنوان النافذة النشطة."""
     t = (window_title or "").lower()
     if not t:
         return None
     for name, keywords, cmds in APP_PROFILES:
-        if any(kw in t for kw in keywords):
+        if any(_keyword_in_title(kw, t) for kw in keywords):
             return name, cmds
     return None
 
@@ -304,7 +315,9 @@ def parse_user_commands_scoped(
         nk = normalize(name)
         if not nk:
             continue
-        actions = [a.strip() for a in rhs.split(",") if a.strip()]
+        from app.talon_rules import split_actions
+
+        actions = split_actions(rhs)
         if not actions:
             continue
         if cur_scope:
@@ -368,9 +381,24 @@ def _open_url(url: str) -> bool:
 
 
 def _open_app(spec: str) -> bool:
-    target = _SAFE_APPS.get(spec.strip().lower(), spec.strip())
-    if not target:
+    key = spec.strip().lower()
+    if not key:
         return False
+    target = _SAFE_APPS.get(key)
+    if target is None:
+        allow_custom = os.environ.get("MUMLI_ALLOW_CUSTOM_APPS") == "1"
+        raw = spec.strip()
+        if not allow_custom:
+            print(
+                f"[user-cmd] تم رفض تشغيل برنامج غير مدرج في القائمة الآمنة: {raw!r} "
+                "(فعّل MUMLI_ALLOW_CUSTOM_APPS=1 إن كنت تثق بالمصدر)",
+                flush=True,
+            )
+            return False
+        if raw.lower().endswith(_DANGEROUS_EXTS) or "://" in raw:
+            print(f"[user-cmd] تم رفض امتداد/مسار غير آمن: {raw!r}", flush=True)
+            return False
+        target = raw
     try:
         if sys.platform.startswith("win"):
             os.startfile(target)  # noqa: S606 — طلب صريح من المستخدم لفتح برنامج

@@ -39,6 +39,11 @@ WM_PAINT = 0x000F
 WM_DESTROY = 0x0002
 WM_QUIT = 0x0012
 WM_USER_UPDATE = 0x0400 + 77
+ERROR_CLASS_ALREADY_EXISTS = 1410
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 # خريطة أسماء الأرقام العربية والإنجليزية إلى 1..9
 DIGIT_WORDS: dict[str, int] = {
@@ -94,12 +99,21 @@ def rect_center(rect: tuple[int, int, int, int]) -> tuple[int, int]:
 #  أفعال الماوس
 # --------------------------------------------------------------------------- #
 def _screen_rect() -> tuple[int, int, int, int]:
+    """مساحة الشاشة الكاملة (تدعم الشاشات المتعددة على ويندوز)."""
     if not _is_win:
         return (0, 0, 1920, 1080)
     try:
         import ctypes
 
         u = ctypes.windll.user32
+        u.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u.GetSystemMetrics.restype = ctypes.c_int
+        vw = int(u.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = int(u.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if vw > 0 and vh > 0:
+            vx = int(u.GetSystemMetrics(SM_XVIRTUALSCREEN))
+            vy = int(u.GetSystemMetrics(SM_YVIRTUALSCREEN))
+            return (vx, vy, vx + vw, vy + vh)
         return (0, 0, int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1)))
     except Exception:  # noqa: BLE001
         return (0, 0, 1920, 1080)
@@ -215,18 +229,24 @@ class MouseGrid:
         self._tid: int = 0
         self._thread: threading.Thread | None = None
         self._wndproc_ref: Any = None
+        self._ready = threading.Event()
+        self._gen = 0  # يمنع نافذة قديمة من الظهور إذا أُستدعي hide() فور show()
 
     def show(self) -> bool:
         with self._lock:
             self.rect = _screen_rect()
             self.active = True
+            self._gen += 1
+            gen = self._gen
+            hwnd = self._hwnd
         if not _is_win:
             return True
-        if self._hwnd:
+        if hwnd:
             self._invalidate()
             return True
+        self._ready.clear()
         self._thread = threading.Thread(
-            target=self._run_overlay, daemon=True, name="mumli-mouse-grid"
+            target=self._run_overlay, args=(gen,), daemon=True, name="mumli-mouse-grid"
         )
         self._thread.start()
         return True
@@ -258,21 +278,31 @@ class MouseGrid:
     def hide(self) -> None:
         with self._lock:
             self.active = False
+            self._gen += 1
             hwnd, self._hwnd = self._hwnd, None
             tid, self._tid = self._tid, 0
         if _is_win and hwnd:
             try:
                 import ctypes
+                from ctypes import wintypes
 
                 u = ctypes.windll.user32
+                u.DestroyWindow.argtypes = [wintypes.HWND]
+                u.DestroyWindow.restype = wintypes.BOOL
                 u.DestroyWindow(hwnd)
             except Exception:  # noqa: BLE001
                 pass
         if _is_win and tid:
             try:
                 import ctypes
+                from ctypes import wintypes
 
-                ctypes.windll.user32.PostThreadMessageW(ctypes.c_uint32(tid), WM_QUIT, 0, 0)
+                u = ctypes.windll.user32
+                u.PostThreadMessageW.argtypes = [
+                    wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+                ]
+                u.PostThreadMessageW.restype = wintypes.BOOL
+                u.PostThreadMessageW(wintypes.DWORD(tid), WM_QUIT, 0, 0)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -283,12 +313,18 @@ class MouseGrid:
         if hwnd:
             try:
                 import ctypes
+                from ctypes import wintypes
 
-                ctypes.windll.user32.PostMessageW(hwnd, WM_USER_UPDATE, 0, 0)
+                u = ctypes.windll.user32
+                u.PostMessageW.argtypes = [
+                    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+                ]
+                u.PostMessageW.restype = wintypes.BOOL
+                u.PostMessageW(hwnd, WM_USER_UPDATE, 0, 0)
             except Exception:  # noqa: BLE001
                 pass
 
-    def _run_overlay(self) -> None:
+    def _run_overlay(self, gen: int = 0) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -328,7 +364,10 @@ class MouseGrid:
 
         k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         k.GetModuleHandleW.restype = wintypes.HMODULE
+        k.GetCurrentThreadId.argtypes = []
         k.GetCurrentThreadId.restype = ctypes.c_uint32
+        k.GetLastError.argtypes = []
+        k.GetLastError.restype = wintypes.DWORD
         u.DefWindowProcW.argtypes = [
             wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
         ]
@@ -336,15 +375,69 @@ class MouseGrid:
         u.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
         u.BeginPaint.restype = wintypes.HDC
         u.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+        u.EndPaint.restype = wintypes.BOOL
+        u.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+        u.FillRect.restype = ctypes.c_int
+        u.DrawTextW.argtypes = [
+            wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int,
+            ctypes.POINTER(wintypes.RECT), wintypes.UINT,
+        ]
+        u.DrawTextW.restype = ctypes.c_int
+        u.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+        u.InvalidateRect.restype = wintypes.BOOL
+        u.PostQuitMessage.argtypes = [ctypes.c_int]
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+        u.RegisterClassExW.restype = wintypes.ATOM
         u.SetLayeredWindowAttributes.argtypes = [
             wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD
         ]
+        u.SetLayeredWindowAttributes.restype = wintypes.BOOL
         u.CreateWindowExW.argtypes = [
             wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
         ]
         u.CreateWindowExW.restype = wintypes.HWND
+        u.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+        ]
+        u.GetMessageW.restype = ctypes.c_int
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.restype = LRESULT
+        u.DestroyWindow.argtypes = [wintypes.HWND]
+        u.DestroyWindow.restype = wintypes.BOOL
+        g.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+        g.CreateSolidBrush.restype = wintypes.HBRUSH
+        g.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.COLORREF]
+        g.CreatePen.restype = wintypes.HPEN
+        g.GetStockObject.argtypes = [ctypes.c_int]
+        g.GetStockObject.restype = wintypes.HGDIOBJ
+        g.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g.SelectObject.restype = wintypes.HGDIOBJ
+        g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g.DeleteObject.restype = wintypes.BOOL
+        g.Rectangle.argtypes = [
+            wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+        ]
+        g.Rectangle.restype = wintypes.BOOL
+        g.MoveToEx.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        g.MoveToEx.restype = wintypes.BOOL
+        g.LineTo.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        g.LineTo.restype = wintypes.BOOL
+        g.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+        g.SetBkMode.restype = ctypes.c_int
+        g.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+        g.SetTextColor.restype = wintypes.COLORREF
+        g.CreateFontW.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.LPCWSTR,
+        ]
+        g.CreateFontW.restype = wintypes.HFONT
 
         def _paint(hwnd: Any) -> None:
             ps = PAINTSTRUCT()
@@ -411,7 +504,17 @@ class MouseGrid:
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinst
         wc.lpszClassName = cls_name
-        u.RegisterClassExW(ctypes.byref(wc))
+        if not u.RegisterClassExW(ctypes.byref(wc)):
+            if k.GetLastError() != ERROR_CLASS_ALREADY_EXISTS:
+                with self._lock:
+                    self.active = False
+                self._ready.set()
+                return
+
+        with self._lock:
+            if not self.active or gen != self._gen:
+                self._ready.set()
+                return
 
         x1, y1, x2, y2 = _screen_rect()
         ex_style = (
@@ -425,11 +528,18 @@ class MouseGrid:
         if not hwnd:
             with self._lock:
                 self.active = False
+            self._ready.set()
             return
+        with self._lock:
+            if not self.active or gen != self._gen:
+                u.DestroyWindow(hwnd)
+                self._ready.set()
+                return
+            self._tid = int(k.GetCurrentThreadId())
+            self._hwnd = hwnd
+        self._ready.set()
         u.SetLayeredWindowAttributes(hwnd, 0, 125, LWA_ALPHA)
         u.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
-        self._tid = int(k.GetCurrentThreadId())
-        self._hwnd = hwnd
         try:
             msg = wintypes.MSG()
             while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:

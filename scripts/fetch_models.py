@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import shutil
 import sys
 import urllib.request
@@ -21,10 +22,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = ROOT / "models"
 LOCAL_SRC = ROOT / "engine-src" / "models"
-REMOTE_BASE = "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models"
+# مرجع ثابت لـ commit محدّد (يمنع تغيّر الملفات بصمت عند إعادة البناء)
+REMOTE_BASE = "https://raw.githubusercontent.com/dkaraush/tinyasr/27a9038d667b49350b529dfcadb45c210f98be75/models"
 
 # ما يحتاجه البرنامج فعليًا
 MODELS = ["ar.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar"]
+
+# بصمات SHA-256 للتحقق من سلامة الملفات بعد فك الضغط (حدّثها عند ترقية النماذج)
+EXPECTED_SHA256: dict[str, str] = {
+    "ar.tzf": "9d7104277ee5cb5e6e2b66ad135ea1eea841ea43b1eb4108227e1ad47bcfaf41",
+    "en-ru-uk.tzf": "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69",
+    "silero_vad.onnx": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+    "tinypar.tpar": "0a1d94dd4580a67ba3a38946ff66681e2640bf02e411604410a12b6103896ac9",
+}
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 USER_AGENT = "mumli-desktop/1.0"
 
@@ -102,6 +120,9 @@ def main() -> int:
                 continue
         try:
             unpack(src, dest / name)
+            expected = EXPECTED_SHA256.get(name)
+            if expected and _sha256(dest / name) != expected.lower():
+                raise ValueError(f"فشل التحقق من بصمة SHA-256 للملف {name}")
         except Exception as ex:  # noqa: BLE001
             print(f"  ❌ فشل فك الضغط: {ex}", file=sys.stderr)
             failed.append(name)

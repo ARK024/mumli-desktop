@@ -591,6 +591,212 @@ def test_office_and_libreoffice_profiles() -> None:
         assert d in sendinput.VK
 
 
+def test_reformat_space_and_context_hints() -> None:
+    from app import asr, router, spacing
+
+    # 1) إعادة تنسيق النص
+    assert spacing.reformat_text("مرحبا   بكم ،  كيف   حالك ؟") == "مرحبا بكم، كيف حالك؟"
+    assert spacing.reformat_text("افتح ملفmain واكتب 3.14!") == "افتح ملف main واكتب 3.14!"
+    assert spacing.reformat_text("س1.س2.س3.س4.", "paragraph") == "س1. س2. س3.\n\nس4."
+    assert spacing.reformat_text("سطر أول\n\nسطر ثاني", "single_line") == "سطر أول سطر ثاني"
+    assert spacing.reformat_text(" ( تجربة ) ") == "(تجربة)"
+
+    # 2) أمر المسافة لا يُحذف من SmartSpacer
+    assert commands.match_symbol("مسافة")[1] == ["@space"]
+    assert commands.match_symbol("سبيس")[1] == ["@space"]
+    assert commands.match("سبيس", mode="command")[1] == ["@space"]
+    assert commands.match("space", mode="code")[1] == ["@space"]
+
+    # 3) دمج الكلمات الخاصة وتلميحات السياق حسب الوضع
+    merged = asr.merge_hotwords("مُملي، GitHub", commands.context_hints("command"))
+    assert merged is not None
+    items = merged.splitlines()
+    assert items[0] == "مُملي" and items[1] == "GitHub"
+    assert len(items) == len({x.lower() for x in items})
+    assert "camel" in commands.context_hints("code")
+    assert "مسافة" in commands.context_hints("dictate")
+
+    # 4) أمر إعادة التنسيق الصوتي في الموجّه (مع محاكاة transform_selection)
+    seen: list[str] = []
+    orig_tf = router.system_actions.transform_selection
+    try:
+        router.system_actions.transform_selection = lambda fn: seen.append(
+            fn("مرحبا   بكم ،كيف   حالك ؟")
+        ) or True
+
+        class _Dummy:
+            _last_action = None
+
+            def _flash_cmd(self, _label: str) -> None:
+                pass
+
+        assert router.handle_system_and_smart(_Dummy(), "نسق النص")
+        assert seen == ["مرحبا بكم، كيف حالك؟"]
+    finally:
+        router.system_actions.transform_selection = orig_tf
+
+
+def test_improvements_regression() -> None:
+    import os
+
+    from app import (
+        __version__,
+        audio,
+        config,
+        live,
+        sendinput,
+        tray,
+    )
+
+    # 1) مصدر واحد للإصدار + استيراد tray/hotkey بأمان خارج ويندوز
+    assert __version__ == config.VERSION == "1.0.0"
+    assert hasattr(tray, "Tray")
+    assert hotkey.parse_hotkey("ctrl+shift+space") is not None
+    assert hotkey.parse_hotkey("a") is None  # رفض حرف عادي بدون modifier
+    assert hotkey.normalize_hotkey("Ctrl+Shift+Space") == "ctrl+shift+space"
+
+    # 2) كتابة ذرّية للإعدادات وفحص مخاطر النسخة الاحتياطية
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "settings.json"
+        assert storage.save_settings_patch(p, {"lang": "en", "speed": "balanced"})
+        assert storage.load_settings(p) == {"lang": "en", "speed": "balanced"}
+        p_bak = Path(tmp) / "bak.json"
+        p_bak.write_text(
+            '{"lang":"ar","unknown":"x","user_commands":"evil = app:C:\\\\bad.bat"}',
+            encoding="utf-8",
+        )
+        cleaned, err = storage.read_backup_json(p_bak)
+        assert err == "" and cleaned is not None and "unknown" not in cleaned
+        assert storage.inspect_backup_risks(cleaned) == ["C:\\bad.bat"]
+
+    # 3) SendInput: أزواج UTF-16LE للإيموجي والمفاتيح الممتدّة
+    codes = sendinput._unicode_codes("مرحبا😀")
+    assert len(codes) == 5 + 2  # الإيموجي = زوج surrogate
+    assert "pgup" in sendinput._EXTENDED_KEYS and "delete" in sendinput._EXTENDED_KEYS
+
+    # 4) talon_rules & user_commands: أوقات 10:30 وفواصل مهرَّبة وحماية _open_app
+    rules = talon_rules.parse_rule_text("موقعي = الساعه 10:30\nتحية = Hello\\, world!, @enter")
+    assert len(rules) == 2
+    assert rules[0].actions == ("الساعه 10:30",)
+    assert rules[1].actions == ("Hello, world!", "@enter")
+    uc_escaped = user_commands.parse_user_commands("greeting = Hello\\, world!, @enter")
+    assert uc_escaped[commands.normalize("greeting")] == ["Hello, world!", "@enter"]
+    assert user_commands._open_app("C:\\evil\\run.bat") is False
+    assert user_commands._open_app("cmd") is False
+    os.environ["MUMLI_ALLOW_CUSTOM_APPS"] = "1"
+    try:
+        assert user_commands._open_app("C:\\evil\\run.bat") is False  # امتداد محظور دومًا
+    finally:
+        os.environ.pop("MUMLI_ALLOW_CUSTOM_APPS", None)
+
+    # 5) detect_profile بحدود الكلمات (لا تطابق Barcode/Password/Stylesheets)
+    assert user_commands.detect_profile("Barcode Scanner") is None
+    assert user_commands.detect_profile("Password Manager") is None
+    assert user_commands.detect_profile("Stylesheets Editor") is None
+    assert user_commands.detect_profile("main.py - Visual Studio Code")[0] == "برمجة"
+
+    # 6) commands: إزالة تعارض pound وصيغة @ الصحيحة
+    assert commands.match("pound", mode="code")[1] == ["£"]
+    assert commands.match("hash", mode="code")[1] == ["#"]
+    assert commands.match_symbol("آت")[1] == ["@"]
+
+    # 7) formatters: فاصلة بعد اسم الصيغة
+    assert formatters.match_inline_fmt("snake, get user id") == ("snake_case", "get_user_id")
+
+    # 8) spacing: حماية الروابط والإيميلات وأسماء الملفات والإصدارات
+    assert spacing.reformat_text("راجع https://example.com/a.b وmain.py وtest@x.com وv1.2.3") == (
+        "راجع https://example.com/a.b وmain.py وtest@x.com وv1.2.3"
+    )
+    spaced_line = "راجع https://example.com/a.b و main.py و test@x.com و v1.2.3"
+    assert spacing.reformat_text(spaced_line) == spaced_line
+
+    # 9) grammar.resolve_chain: دعم أوامر وضع الأوامر
+    ch = grammar.resolve_chain("تبويب جديد ثم اغلق تبويب")
+    assert ch and [a.keys for a in ch] == [("ctrl", "t"), ("ctrl", "w")], ch
+
+    # 10) router: _trim_words + وضع الكود يدعم .mumli + أولوية المستخدم + نافذة الأوامر الخطرة
+    assert router._trim_words("واحد اثنين ثلاثة أربعة خمسة ستة سبعة ثمانية تسعة", 4) == (
+        "ستة سبعة ثمانية تسعة"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        nd = Path(tmp)
+        cdir = nd / "commands"
+        cdir.mkdir()
+        (cdir / "custom.mumli").write_text(
+            "mode: code, dictate\n---\nتوقيعي: Ahmed\n", encoding="utf-8"
+        )
+        reg = talon_rules.RuleRegistry(cdir)
+        reg.reload(force=True)
+        armed: list[str] = []
+
+        class _Api:
+            _mode = "code"
+            current_lang = "en"
+            _rules = reg
+            _user_cmds: dict[str, list[str]] = {}
+            _notes_dir = nd
+            _snippets: dict[str, str] = {}
+            _sleeping = False
+            _grid = type("G", (), {"active": False})()
+            _cmd_timer = None
+            _cmd_pending = ""
+            _fmt = ""
+            _fmt_until = 0.0
+            _cmd_show = ""
+            _cmd_until = 0.0
+            _last_written_len = 0
+            _last_action = None
+
+            def _cancel_pending_command_timer_only(self) -> None:
+                self._cmd_timer = None
+
+            def _flash_cmd(self, label: str, secs: float = 1.6) -> None:
+                self._cmd_show = label
+
+            def _arm_pending(self, show: str, run: object) -> None:
+                armed.append(show)
+                self._cmd_timer = object()
+
+            def _write_text(self, t: str, d: object, i: object) -> None:
+                pass
+
+        ap = _Api()
+        router.dispatch_code(ap, "توقيعي", None, None)
+        assert any("توقيعي" in s for s in armed), armed
+
+        ap._mode = "dictate"
+        armed.clear()
+        router.dispatch_dictate(ap, "اقفل الشاشة", None, None)
+        assert any("قفل الشاشة" in s for s in armed), armed
+
+        # فحص تحذير عدم وجود نص محدد في transform_selection
+        orig_tf = router.system_actions.transform_selection
+        try:
+            router.system_actions.transform_selection = lambda _fn: False
+            assert router.handle_system_and_smart(ap, "كله كابيتال")
+            assert "لم يُحدَّد" in ap._cmd_show
+        finally:
+            router.system_actions.transform_selection = orig_tf
+
+    # 11) LiveDictation.clear() يمسح _new أيضًا
+    ld = live.LiveDictation(None)  # type: ignore[arg-type]
+    ld.committed = [{"text": "مرحبا"}]
+    ld._new = ["مرحبا"]
+    ld.clear()
+    assert ld.committed == [] and ld.drain_new_chunks() == []
+
+    # 12) audio: فك ترميز متدفّق + خطأ واضح لملف مفقود
+    sample = ROOT / "tests" / "sample_ar.mp3"
+    if sample.is_file():
+        chunks = list(audio.iter_audio_chunks(sample, chunk_seconds=3.0))
+        assert len(chunks) >= 2 and sum(c.size for c in chunks) > 16000
+    try:
+        audio.load_audio(ROOT / "does_not_exist_123.mp3")
+        raise AssertionError("يجب رفع FileNotFoundError")
+    except FileNotFoundError:
+        pass
+
+
 def main() -> None:
     tests = [
         test_grammar,
@@ -606,6 +812,8 @@ def main() -> None:
         test_quick_command_builder_and_backup,
         test_asr_accuracy_helpers,
         test_office_and_libreoffice_profiles,
+        test_reformat_space_and_context_hints,
+        test_improvements_regression,
     ]
     for fn in tests:
         fn()

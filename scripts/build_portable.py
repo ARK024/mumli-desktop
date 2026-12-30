@@ -27,6 +27,12 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 
+sys.path.insert(0, str(ROOT))
+try:
+    from app import __version__ as APP_VERSION
+except Exception:  # noqa: BLE001
+    APP_VERSION = "1.0.0"
+
 ENGINE_LIBS = {
     "windows": [
         ROOT / "engine" / "tinyasr.dll",
@@ -177,7 +183,7 @@ def human(n: int) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="تجميع نسخة مُملي المحمولة")
-    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--version", default=APP_VERSION)
     ap.add_argument("--target", default=platform_target(),
                     choices=["windows", "linux", "macos"])
     ap.add_argument("--skip-build", action="store_true",

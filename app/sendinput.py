@@ -33,8 +33,16 @@ INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 INPUT_HARDWARE = 2
 
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+
+# مفاتيح ممتدّة تحتاج علم KEYEVENTF_EXTENDEDKEY للتوافق مع الألعاب والطرفيات وRDP
+_EXTENDED_KEYS = frozenset({
+    "home", "end", "pgup", "pgdn", "up", "down", "left", "right", "delete",
+    "win", "volup", "voldown", "volmute", "playpause", "nexttrack", "prevtrack",
+    "printscr",
+})
 
 VK_CONTROL = 0x11
 VK_V = 0x56
@@ -107,6 +115,8 @@ def _user32():
     u.SendInput.restype = _DWORD
     u.GetForegroundWindow.argtypes = []
     u.GetForegroundWindow.restype = ctypes.c_void_p
+    u.LockWorkStation.argtypes = []
+    u.LockWorkStation.restype = ctypes.c_bool
     _U = u
     print(
         f"[sendinput] جاهز — sizeof(INPUT)={ctypes.sizeof(INPUT)} "
@@ -150,6 +160,15 @@ def _key(vk: int, flags: int = 0) -> INPUT:
     )
 
 
+def _unicode_codes(text: str) -> list[int]:
+    """تحويل النص إلى وحدات UTF-16LE (يدعم الإيموجي وأزواج surrogate > U+FFFF)."""
+    raw = text.encode("utf-16-le")
+    return [
+        int.from_bytes(raw[i:i + 2], "little")
+        for i in range(0, len(raw), 2)
+    ]
+
+
 def type_text(text: str) -> bool:
     """إرسال `text` كمفاتيح يونيكود إلى التطبيق المركّز. يُرجع False عند الفشل."""
     u = _user32()
@@ -157,12 +176,12 @@ def type_text(text: str) -> bool:
         return False
     # محرّرات ويندوز تنتظر CR للسطر الجديد
     clean = text.replace("\r\n", "\n").replace("\n", "\r")
+    codes = _unicode_codes(clean)
     try:
-        for i in range(0, len(clean), _BATCH):
-            part = clean[i:i + _BATCH]
+        for i in range(0, len(codes), _BATCH):
+            part = codes[i:i + _BATCH]
             items: list[INPUT] = []
-            for ch in part:
-                code = ord(ch)
+            for code in part:
                 items.append(INPUT(
                     type=INPUT_KEYBOARD,
                     union=_INPUTUNION(ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)),
@@ -257,12 +276,14 @@ def send_chord(keys: list[str]) -> bool:
     downs: list[INPUT] = []
     ups: list[INPUT] = []
     for name in keys:
-        vk = VK.get(name.strip().lower())
+        kname = name.strip().lower()
+        vk = VK.get(kname)
         if vk is None:
             print(f"[sendinput] مفتاح غير معروف: {name!r}", flush=True)
             return False
-        downs.append(_key(vk, 0))
-        ups.append(_key(vk, KEYEVENTF_KEYUP))
+        ext = KEYEVENTF_EXTENDEDKEY if kname in _EXTENDED_KEYS else 0
+        downs.append(_key(vk, ext))
+        ups.append(_key(vk, ext | KEYEVENTF_KEYUP))
     label = "+".join(keys)
     if not _send(downs, f"{label} نزول"):
         return False

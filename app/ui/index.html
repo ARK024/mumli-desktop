@@ -87,9 +87,15 @@
     </div>
 
     <div id="result" class="card" hidden>
-      <textarea id="text" readonly spellcheck="false" placeholder="سيظهر النص هنا…" aria-label="النص المفرَّغ"></textarea>
+      <textarea id="text" spellcheck="false" placeholder="سيظهر النص هنا…" aria-label="النص المفرَّغ"></textarea>
       <div class="actions">
         <button id="copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
+        <select id="reformat-style" aria-label="نمط إعادة التنسيق" title="اختر شكل إعادة تنسيق النص">
+          <option value="clean">تنسيق وتنظيف</option>
+          <option value="paragraph">تقسيم فقرات</option>
+          <option value="single_line">سطر واحد</option>
+        </select>
+        <button id="reformat-file" title="إعادة تنسيق المسافات والترقيم والفقرات"><span class="t">إعادة تنسيق</span></button>
         <button id="speak-file"><span class="t">اقرأ النص</span></button>
         <button id="save"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كملف .txt</span></button>
         <button id="save-srt" hidden><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg><span class="t">حفظ كترجمة .srt</span></button>
@@ -111,10 +117,13 @@
         <button id="mic" class="mic" aria-pressed="false">
           <svg class="ic" aria-hidden="true"><use id="mic-use" href="#i-mic"/></svg><span class="t" id="mic-label">ابدأ الإملاء</span>
         </button>
+        <button id="mic-cancel" class="ghost" hidden title="إلغاء الإملاء أو الأمر المعلّق فورًا"><span class="t">إلغاء</span></button>
         <div id="live-timer" class="timer" hidden aria-live="off">00:00</div>
+        <div id="live-meter" class="meter" hidden aria-hidden="true" title="مستوى صوت الميكروفون"><div id="live-meter-fill" class="meter-fill"></div></div>
         <span id="live-target" class="live-target"><svg class="ic" aria-hidden="true"><use href="#i-target"/></svg><span class="t"> الهدف: —</span></span>
         <span id="live-profile" class="badge" hidden>عام</span>
         <span id="live-cmd" class="badge cmd-badge" hidden></span>
+        <span id="live-speed-hint" class="badge" hidden></span>
       </div>
     </div>
 
@@ -125,6 +134,7 @@
       <p id="live-placeholder" class="placeholder">اضغط المايك — يُكتب النص في التطبيق المركّز، وتظهر نسخة هنا.</p>
       <div class="actions">
         <button id="live-copy" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="t">نسخ النص</span></button>
+        <button id="live-reformat" title="إعادة تنسيق النص المباشر ونسخه"><span class="t">تنسيق ونسخ</span></button>
         <button id="live-speak"><span class="t">اقرأ</span></button>
         <button id="live-clear" class="ghost"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg><span class="t">مسح</span></button>
         <span id="live-stats" class="badge" hidden></span>
@@ -217,6 +227,8 @@
         <select id="hotkey" dir="ltr" title="اختصار لوحة المفاتيح لبدء وإيقاف الإملاء من أي برنامج">
           <option value="ctrl+alt+m">Ctrl+Alt+M</option>
           <option value="ctrl+alt+space">Ctrl+Alt+Space</option>
+          <option value="ctrl+shift+space">Ctrl+Shift+Space</option>
+          <option value="f8">F8</option>
           <option value="f9">F9</option>
           <option value="off">معطّل</option>
         </select>
