@@ -171,11 +171,16 @@ def test_system_actions_and_scoped_commands() -> None:
         note_text = storage.notes_path(nd).read_text(encoding="utf-8")
         assert "اشتري لبن" in note_text and "{" not in note_text, note_text
 
-    # أمان المنصات غير ويندوز
-    assert system_actions.is_power_saver() is False
-    assert system_actions.set_power_throttling(True) is False
-    assert system_actions.set_thread_priority(system_actions.THREAD_ABOVE_NORMAL) is False
-    assert system_actions.get_process_priority() is None
+    # أمان المنصات غير ويندوز (وعمل الدوال بلا أخطاء على ويندوز)
+    if not sys.platform.startswith("win"):
+        assert system_actions.is_power_saver() is False
+        assert system_actions.set_power_throttling(True) is False
+        assert system_actions.set_thread_priority(system_actions.THREAD_ABOVE_NORMAL) is False
+        assert system_actions.get_process_priority() is None
+    else:
+        assert isinstance(system_actions.is_power_saver(), bool)
+        assert isinstance(system_actions.set_power_throttling(True), bool)
+        assert system_actions.set_power_throttling(False) in (True, False)
     assert system_actions.set_process_priority(None) is False
 
     # أوامر مخصّصة لكل برنامج بنطاقات [chrome] / [code]
