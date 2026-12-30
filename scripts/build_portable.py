@@ -7,7 +7,7 @@
   3: ضغط كل شيء في `dist/mumli-desktop-<إصدار>-<نظام>.zip`.
 
 الاستخدام:
-    python scripts/build_portable.py [--version 1.0.0] [--target windows|linux]
+    python scripts/build_portable.py [--version 1.1.0] [--target windows|linux]
 
 قبل بناء نسخة ويندوز على ليندوز (cross-compile):
     cargo build --release --features c-api --target x86_64-pc-windows-gnu
@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT))
 try:
     from app import __version__ as APP_VERSION
 except Exception:  # noqa: BLE001
-    APP_VERSION = "1.0.0"
+    APP_VERSION = "1.1.0"
 
 ENGINE_LIBS = {
     "windows": [

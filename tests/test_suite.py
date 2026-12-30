@@ -654,7 +654,7 @@ def test_improvements_regression() -> None:
     )
 
     # 1) مصدر واحد للإصدار + استيراد tray/hotkey بأمان خارج ويندوز
-    assert __version__ == config.VERSION == "1.0.0"
+    assert __version__ == config.VERSION == "1.1.0"
     assert hasattr(tray, "Tray")
     assert hotkey.parse_hotkey("ctrl+shift+space") is not None
     assert hotkey.parse_hotkey("a") is None  # رفض حرف عادي بدون modifier

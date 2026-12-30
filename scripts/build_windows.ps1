@@ -1,12 +1,12 @@
 ﻿# بناء نسخة مُملي المحمولة لويندوز (Portable ZIP)
-# الاستخدام:  powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Version 1.0.0
+# الاستخدام:  powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Version 1.1.0
 #
 # المتطلبات على جهازك:
 #   - Python 3.10+  (https://python.org — ضع علامة "Add to PATH")
 #   - (اختياري) Rust + llvm-mingw لإعادة بناء tinyasr.dll من المصدر
 
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [switch]$SkipEngine
 )
 

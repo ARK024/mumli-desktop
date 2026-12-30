@@ -28,7 +28,7 @@
 
 ## 📦 التحميل والتشغيل (ويندوز)
 
-1. حمّل `mumli-desktop-1.0.0-windows.zip` (≈117MB، شاملة النماذج) من [أحدث إصدار](https://github.com/ARK024/mumli-desktop/releases/latest).
+1. حمّل `mumli-desktop-1.1.0-windows.zip` (≈117MB، شاملة النماذج) من [أحدث إصدار](https://github.com/ARK024/mumli-desktop/releases/latest).
 2. اضغط عليه بزر الفأرة الأيمن → **Extract All** (استخراج).
 3. افتح مجلد `mumli-desktop` وشغّل `Mumli.exe` — **لا حاجة للتثبيت**، وكل الملفات بجانب بعضها.
 
