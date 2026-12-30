@@ -110,13 +110,15 @@ mod dynlib {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
     }
 
     pub unsafe fn open(path: &Path) -> Result<*mut c_void, String> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let h = unsafe { LoadLibraryW(wide.as_ptr()) };
         if h.is_null() {
-            Err(format!("فشل تحميل مكتبة المحرّك: {}", path.display()))
+            let code = unsafe { GetLastError() };
+            Err(format!("فشل تحميل مكتبة المحرّك (خطأ {}): {}", code, path.display()))
         } else {
             Ok(h)
         }
@@ -238,6 +240,7 @@ pub fn find_library(explicit: Option<&Path>) -> Result<PathBuf, String> {
         base.join("..").join("engine").join(name),
         cwd.join(name),
         cwd.join("engine").join(name),
+        cwd.join("..").join("engine").join(name),
     ];
     for c in candidates {
         if c.is_file() {

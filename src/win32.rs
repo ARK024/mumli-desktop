@@ -379,6 +379,7 @@ pub mod imp {
 
     #[link(name = "winmm")]
     unsafe extern "system" {
+        fn waveInGetNumDevs() -> u32;
         fn waveInOpen(
             phwi: *mut *mut c_void,
             u_device_id: u32,
@@ -393,6 +394,24 @@ pub mod imp {
         fn waveInStart(hwi: *mut c_void) -> u32;
         fn waveInReset(hwi: *mut c_void) -> u32;
         fn waveInClose(hwi: *mut c_void) -> u32;
+    }
+
+    pub fn mic_device_count() -> u32 {
+        unsafe { waveInGetNumDevs() }
+    }
+
+    fn mm_error_desc(code: u32) -> &'static str {
+        match code {
+            0 => "OK",
+            1 => "خطأ عام (MMSYSERR_ERROR)",
+            2 => "لا يوجد جهاز إدخال صالح (MMSYSERR_BADDEVICEID)",
+            4 => "الميكروفون مستخدم بواسطة برنامج آخر (MMSYSERR_ALLOCATED)",
+            6 => "لا يوجد تعريف للميكروفون (MMSYSERR_NODRIVER)",
+            7 => "نفدت الذاكرة (MMSYSERR_NOMEM)",
+            11 => "معامل غير صالح (MMSYSERR_INVALPARAM)",
+            32 => "صيغة الصوت غير مدعومة (WAVERR_BADFORMAT)",
+            _ => "خطأ غير معروف في WinMM",
+        }
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -839,18 +858,34 @@ pub mod imp {
 
     impl MicCapture {
         pub fn start(tx: Sender<Vec<f32>>) -> Result<Self, String> {
+            let num_devs = mic_device_count();
+            crate::storage::log_line(&format!("[mic] بدء الفتح · عدد أجهزة الإدخال={}", num_devs));
+            if num_devs == 0 {
+                return Err("لم يُعثر على أي ميكروفون متصل (تأكد من توصيل المايك وإذن ويندوز).".into());
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = stop.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
             let handle = std::thread::Builder::new()
                 .name("mumli-mic".into())
                 .spawn(move || unsafe {
-                    run_wave_in(tx, stop_bg);
+                    run_wave_in(tx, stop_bg, ready_tx);
                 })
                 .map_err(|e| format!("فشل تشغيل خيط الميكروفون: {}", e))?;
-            Ok(Self {
-                stop,
-                handle: Some(handle),
-            })
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok(Ok(())) => Ok(Self {
+                    stop,
+                    handle: Some(handle),
+                }),
+                Ok(Err(e)) => {
+                    let _ = handle.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    stop.store(true, Ordering::SeqCst);
+                    Err("انتهت مهلة فتح الميكروفون — تحقّق من إذن الميكروفون في إعدادات ويندوز.".into())
+                }
+            }
         }
 
         pub fn stop(mut self) {
@@ -861,33 +896,82 @@ pub mod imp {
         }
     }
 
-    unsafe fn run_wave_in(tx: Sender<Vec<f32>>, stop: Arc<AtomicBool>) {
-        let fmt = WaveFormatEx {
-            w_format_tag: 1, // WAVE_FORMAT_PCM
-            n_channels: 1,
-            n_samples_per_sec: 16_000,
-            n_avg_bytes_per_sec: 32_000,
-            n_block_align: 2,
-            w_bits_per_sample: 16,
-            cb_size: 0,
-        };
+    unsafe fn run_wave_in(
+        tx: Sender<Vec<f32>>,
+        stop: Arc<AtomicBool>,
+        ready_tx: Sender<Result<(), String>>,
+    ) {
+        let candidates: [(u32, u16); 5] = [
+            (16_000, 1),
+            (48_000, 1),
+            (44_100, 1),
+            (48_000, 2),
+            (44_100, 2),
+        ];
         let mut hwi: *mut c_void = std::ptr::null_mut();
-        // WAVE_MAPPER = u32::MAX, CALLBACK_NULL = 0
-        if unsafe { waveInOpen(&mut hwi, u32::MAX, &fmt, 0, 0, 0) } != 0 || hwi.is_null() {
-            eprintln!("[mic] تعذّر فتح الميكروفون عبر waveInOpen");
+        let mut chosen_rate = 16_000u32;
+        let mut chosen_ch = 1u16;
+        let mut last_err = 0u32;
+        let mut opened = false;
+        for (rate, ch) in candidates {
+            let block_align = ch * 2;
+            let fmt = WaveFormatEx {
+                w_format_tag: 1, // WAVE_FORMAT_PCM
+                n_channels: ch,
+                n_samples_per_sec: rate,
+                n_avg_bytes_per_sec: rate * block_align as u32,
+                n_block_align: block_align,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let mut try_hwi: *mut c_void = std::ptr::null_mut();
+            // WAVE_MAPPER = u32::MAX, CALLBACK_NULL = 0
+            let rc = unsafe { waveInOpen(&mut try_hwi, u32::MAX, &fmt, 0, 0, 0) };
+            if rc == 0 && !try_hwi.is_null() {
+                hwi = try_hwi;
+                chosen_rate = rate;
+                chosen_ch = ch;
+                opened = true;
+                crate::storage::log_line(&format!(
+                    "[mic] فُتح الميكروفون بنجاح: {}Hz · {}ch PCM16",
+                    rate, ch
+                ));
+                break;
+            }
+            last_err = rc;
+            crate::storage::log_line(&format!(
+                "[mic] فشل فتح {}Hz · {}ch: rc={} ({})",
+                rate,
+                ch,
+                rc,
+                mm_error_desc(rc)
+            ));
+            // إذا لم يكن خطأ صيغة فلا داعي لتجربة صيغ أخرى
+            if rc != 32 {
+                break;
+            }
+        }
+        if !opened {
+            let msg = format!(
+                "تعذّر فتح الميكروفون (رمز {}): {}",
+                last_err,
+                mm_error_desc(last_err)
+            );
+            let _ = ready_tx.send(Err(msg));
             return;
         }
         const BUF_COUNT: usize = 6;
-        const SAMPLES_PER_BUF: usize = 1600; // 100ms @ 16kHz
-        const BYTES_PER_BUF: usize = SAMPLES_PER_BUF * 2;
+        let samples_per_buf: usize = (chosen_rate as usize / 10).max(160); // 100ms
+        let frame_bytes: usize = chosen_ch as usize * 2;
+        let bytes_per_buf: usize = samples_per_buf * frame_bytes;
         const WHDR_DONE: u32 = 1;
 
-        let mut raw_bufs: Vec<Vec<u8>> = (0..BUF_COUNT).map(|_| vec![0u8; BYTES_PER_BUF]).collect();
+        let mut raw_bufs: Vec<Vec<u8>> = (0..BUF_COUNT).map(|_| vec![0u8; bytes_per_buf]).collect();
         let mut hdrs: Vec<WaveHdr> = raw_bufs
             .iter_mut()
             .map(|b| WaveHdr {
                 lp_data: b.as_mut_ptr(),
-                dw_buffer_length: BYTES_PER_BUF as u32,
+                dw_buffer_length: bytes_per_buf as u32,
                 dw_bytes_recorded: 0,
                 dw_user: 0,
                 dw_flags: 0,
@@ -898,24 +982,70 @@ pub mod imp {
             .collect();
 
         for h in &mut hdrs {
-            unsafe {
-                waveInPrepareHeader(hwi, h, size_of::<WaveHdr>() as u32);
-                waveInAddBuffer(hwi, h, size_of::<WaveHdr>() as u32);
+            let p_rc = unsafe { waveInPrepareHeader(hwi, h, size_of::<WaveHdr>() as u32) };
+            let a_rc = unsafe { waveInAddBuffer(hwi, h, size_of::<WaveHdr>() as u32) };
+            if p_rc != 0 || a_rc != 0 {
+                crate::storage::log_line(&format!(
+                    "[mic] تحذير تجهيز مخزن: prepare={} add={}",
+                    p_rc, a_rc
+                ));
             }
         }
-        unsafe { waveInStart(hwi) };
+        let s_rc = unsafe { waveInStart(hwi) };
+        if s_rc != 0 {
+            let msg = format!(
+                "تعذّر بدء التقاط الصوت (رمز {}): {}",
+                s_rc,
+                mm_error_desc(s_rc)
+            );
+            crate::storage::log_line(&format!("[mic] {}", msg));
+            unsafe {
+                for h in &mut hdrs {
+                    waveInUnprepareHeader(hwi, h, size_of::<WaveHdr>() as u32);
+                }
+                waveInClose(hwi);
+            }
+            let _ = ready_tx.send(Err(msg));
+            return;
+        }
+        let _ = ready_tx.send(Ok(()));
 
+        let ch_n = chosen_ch as usize;
+        let mut logged_first = false;
         while !stop.load(Ordering::Relaxed) {
             let mut got_any = false;
             for (i, h) in hdrs.iter_mut().enumerate() {
                 if (h.dw_flags & WHDR_DONE) != 0 {
                     got_any = true;
-                    let nbytes = (h.dw_bytes_recorded as usize).min(BYTES_PER_BUF);
-                    if nbytes >= 2 {
-                        let samples: Vec<f32> = raw_bufs[i][..nbytes]
-                            .chunks_exact(2)
-                            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    let nbytes = (h.dw_bytes_recorded as usize).min(bytes_per_buf);
+                    if nbytes >= frame_bytes {
+                        let mono: Vec<f32> = raw_bufs[i][..nbytes]
+                            .chunks_exact(frame_bytes)
+                            .map(|frame| {
+                                let mut sum = 0.0f32;
+                                for c in 0..ch_n {
+                                    let v = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]);
+                                    sum += v as f32 / 32768.0;
+                                }
+                                sum / ch_n as f32
+                            })
                             .collect();
+                        let samples = if chosen_rate == 16_000 {
+                            mono
+                        } else {
+                            crate::audio::resample_linear(&mono, chosen_rate, 16_000)
+                        };
+                        if !logged_first {
+                            logged_first = true;
+                            let peak = samples
+                                .iter()
+                                .fold(0.0f32, |m, &x| m.max(x.abs()));
+                            crate::storage::log_line(&format!(
+                                "[mic] أول حزمة صوت: {} عيّنة (16kHz) · peak={:.4}",
+                                samples.len(),
+                                peak
+                            ));
+                        }
                         let _ = tx.send(samples);
                     }
                     h.dw_bytes_recorded = 0;
@@ -935,6 +1065,7 @@ pub mod imp {
             }
             waveInClose(hwi);
         }
+        crate::storage::log_line("[mic] تم إغلاق الميكروفون");
     }
 
     // --------------------- أيقونة الـ tray + الاختصار العام --------------------- //
@@ -1392,5 +1523,9 @@ pub fn clipboard_set_text(_text: &str) -> bool {
 }
 #[cfg(not(windows))]
 pub fn process_ram_mb() -> u32 {
+    0
+}
+#[cfg(not(windows))]
+pub fn mic_device_count() -> u32 {
     0
 }

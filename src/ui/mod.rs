@@ -242,6 +242,7 @@ pub struct UiState {
     pub status_line: String,
     pub status_warn: String,
     pub engine_ready: bool,
+    pub engine_error: String,
     pub ram_mb: u32,
     pub file_phase: String, // "idle" | "working" | "done" | "error"
     pub file_name: String,
@@ -270,6 +271,7 @@ impl UiState {
             status_line: "جاهز للكتابة في أي تطبيق مفتوح".into(),
             status_warn: String::new(),
             engine_ready: true,
+            engine_error: String::new(),
             ram_mb: 14,
             file_phase: "idle".into(),
             file_name: String::new(),
@@ -343,6 +345,8 @@ impl UiState {
         c.draw_line(0.0, fy, main_w, fy, t.border, 1.0);
         let dot_col = if self.recording {
             t.danger
+        } else if !self.engine_error.is_empty() {
+            t.danger
         } else if self.engine_ready {
             t.ok
         } else {
@@ -353,6 +357,8 @@ impl UiState {
             "جارٍ الاستماع والكتابة المباشرة..."
         } else if let Some(msg) = &self.toast {
             msg.as_str()
+        } else if !self.engine_error.is_empty() {
+            self.engine_error.as_str()
         } else if self.engine_ready {
             "المحرّك جاهز · دون إنترنت · لا يتتبع بياناتك"
         } else {
@@ -641,7 +647,9 @@ impl UiState {
             true,
         );
 
-        let tgt_txt = if !self.target_title.is_empty() {
+        let tgt_txt = if !self.recording && !self.engine_error.is_empty() {
+            self.engine_error.clone()
+        } else if !self.target_title.is_empty() {
             format!("الهدف: {}  ·  حزمة: {}", self.target_title, self.app_profile)
         } else {
             "الهدف: أي تطبيق تركّز عليه (وورد، متصفح، واتساب، محرّر كود...)".into()
@@ -653,8 +661,12 @@ impl UiState {
             info_w,
             20.0,
             11.5,
-            false,
-            t.muted,
+            !self.recording && !self.engine_error.is_empty(),
+            if !self.recording && !self.engine_error.is_empty() {
+                t.danger
+            } else {
+                t.muted
+            },
             TextAlign::Right,
             true,
         );
@@ -872,10 +884,52 @@ impl UiState {
 
         let cx = pad + cw / 2.0;
         let cy = dy + 94.0;
-        c.fill_circle(cx, cy, 42.0, t.accent_soft);
-        draw_icon(c, Icon::Wave, cx, cy, 34.0, t.accent);
-
-        if self.file_phase == "working" {
+        if self.file_phase == "error" {
+            c.fill_circle(cx, cy, 42.0, t.danger_soft);
+            draw_icon(c, Icon::Stop, cx, cy, 26.0, t.danger);
+            c.draw_text(
+                "تعذّر تفريغ الملف",
+                pad + 40.0,
+                dy + 150.0,
+                cw - 80.0,
+                26.0,
+                16.0,
+                true,
+                t.danger,
+                TextAlign::Center,
+                true,
+            );
+            let err_msg = if self.file_error.is_empty() {
+                "حدث خطأ غير معروف — راجع ملف mumli.log داخل مجلد البرنامج."
+            } else {
+                self.file_error.as_str()
+            };
+            c.draw_text_wrapped(
+                err_msg,
+                pad + 48.0,
+                dy + 184.0,
+                cw - 96.0,
+                56.0,
+                12.5,
+                false,
+                t.text,
+                true,
+                1.45,
+            );
+            self.draw_primary_btn(
+                c,
+                cx - 108.0,
+                dy + 250.0,
+                216.0,
+                44.0,
+                Icon::File,
+                "اختر ملفًا آخر",
+                t,
+                UiAction::PickFile,
+            );
+        } else if self.file_phase == "working" {
+            c.fill_circle(cx, cy, 42.0, t.accent_soft);
+            draw_icon(c, Icon::Wave, cx, cy, 34.0, t.accent);
             c.draw_text(
                 &format!("جارٍ تفريغ: {}", self.file_name),
                 pad + 40.0,
@@ -908,6 +962,8 @@ impl UiState {
             );
             self.draw_ghost_btn(c, cx - 56.0, dy + 252.0, 112.0, 36.0, Icon::Stop, "إلغاء", t, UiAction::CancelFile);
         } else {
+            c.fill_circle(cx, cy, 42.0, t.accent_soft);
+            draw_icon(c, Icon::Wave, cx, cy, 34.0, t.accent);
             self.draw_primary_btn(
                 c,
                 cx - 108.0,

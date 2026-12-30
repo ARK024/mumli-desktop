@@ -132,9 +132,15 @@ impl Router {
             self.typed_chars += out.chars().count();
             self.typed_text.push_str(&out);
             self.last_written_len = out.chars().count();
-            println!("[vk] كُتب ({}): {}", self.typed_chars, out.trim());
+            storage::log_line(&format!(
+                "[vk] SendInput OK: +{} حرف (الإجمالي={})",
+                self.last_written_len, self.typed_chars
+            ));
         } else {
-            eprintln!("[vk] فشلت الكتابة: {}", out.trim());
+            storage::log_line(&format!(
+                "[vk] SendInput فشل (len={})",
+                out.chars().count()
+            ));
         }
     }
 

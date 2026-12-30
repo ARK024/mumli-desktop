@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::commands::normalize;
@@ -10,6 +11,43 @@ use crate::json::Json;
 
 pub const HISTORY_LIMIT: usize = 20;
 pub const NOTES_FILENAME: &str = "notes.txt";
+pub const LOG_FILENAME: &str = "mumli.log";
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+static LOG_PATH: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+pub fn init_log(dir: &Path) -> PathBuf {
+    let _ = fs::create_dir_all(dir);
+    let path = dir.join(LOG_FILENAME);
+    if let Some(m) = LOG_PATH.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = path.clone();
+        }
+    } else {
+        let _ = LOG_PATH.set(Mutex::new(path.clone()));
+    }
+    path
+}
+
+pub fn log_line(msg: &str) {
+    let Some(m) = LOG_PATH.get() else {
+        return;
+    };
+    let Ok(path) = m.lock().map(|g| g.clone()) else {
+        return;
+    };
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() > LOG_MAX_BYTES
+    {
+        let old = path.with_file_name("mumli.log.old");
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(&path, &old);
+    }
+    let (date, time, _, _, _, _, _) = local_stamp();
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{} {}] {}", date, time, msg);
+    }
+}
 
 pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {

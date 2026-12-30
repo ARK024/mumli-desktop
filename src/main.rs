@@ -21,7 +21,7 @@ mod user_commands;
 mod win32;
 
 #[cfg(windows)]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -34,7 +34,7 @@ use asr::{Engine, effective_beam, resolve_langs};
 use asr::merge_hotwords;
 use config::{LANG_MODELS, SAMPLE_RATE, VERSION, base_dir, default_threads};
 #[cfg(windows)]
-use config::{Settings, data_dir, default_low_cpu, lib_name};
+use config::{Settings, data_dir, default_low_cpu};
 #[cfg(windows)]
 use router::{Router, RouterSideEffect};
 
@@ -105,9 +105,21 @@ fn parse_args() -> Args {
         }
     }
     if !args.models.join("ar.tzf").is_file() {
-        let alt = PathBuf::from("models");
-        if alt.join("ar.tzf").is_file() {
-            args.models = alt;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut candidates = vec![
+            base_dir().join("..").join("models"),
+            PathBuf::from("models"),
+            PathBuf::from("..").join("models"),
+        ];
+        #[cfg(windows)]
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
+            candidates.push(PathBuf::from(base).join("Mumli").join("models"));
+        }
+        for alt in candidates {
+            if alt.join("ar.tzf").is_file() {
+                args.models = alt;
+                break;
+            }
         }
     }
     args
@@ -326,6 +338,29 @@ fn run_windows_tray(args: Args) -> i32 {
 
     let mut settings = Settings::load();
     let ddir = data_dir();
+    let log_path = storage::init_log(&ddir);
+    storage::log_line(&format!(
+        "=== بدء تشغيل مُملي v{} === base={} | data={} | models={} | lib_arg={:?} | mode={} | lang={} | dialect={} | speed={} | hotkey={} | threads={} | mic_devs={}",
+        VERSION,
+        base_dir().display(),
+        ddir.display(),
+        args.models.display(),
+        args.lib,
+        settings.mode,
+        settings.lang,
+        settings.dialect,
+        settings.speed,
+        settings.hotkey,
+        default_threads(),
+        win32::mic_device_count()
+    ));
+    for name in ["ar.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar"] {
+        let p = args.models.join(name);
+        let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        storage::log_line(&format!("[models] {} exists={} size={}B", name, p.is_file(), sz));
+    }
+    storage::log_line(&format!("[log] {}", log_path.display()));
+
     let (ev_tx, ev_rx) = mpsc::channel::<win32::TrayEvent>();
     let (ready_tx, ready_rx) = mpsc::channel::<win32::TrayHandle>();
     let (ui_tx, ui_rx) = mpsc::channel::<ui::UiAction>();
@@ -362,27 +397,65 @@ fn run_windows_tray(args: Args) -> i32 {
     let tray = match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(t) => t,
         Err(_) => {
+            storage::log_line("[tray] انتهت مهلة إنشاء أيقونة شريط المهام");
             ui::win_gdiplus::close_window();
             win32::release_mutex(mutex);
             return 1;
         }
     };
 
-    // 3) تحميل النموذج في الخلفية حتى لا ينتظر المستخدم فتح النافذة!
-    let mut engines: HashMap<String, Engine> = HashMap::new();
-    {
-        let m_dir = args.models.clone();
-        let lib_p = args.lib.clone();
-        let init_lang = settings.lang.clone();
-        let tx = eng_tx.clone();
+    // 3) تحميل النموذج الفعلي للوضع الحالي في الخلفية حتى لا ينتظر المستخدم فتح النافذة!
+    let mut engines: HashMap<String, Arc<Engine>> = HashMap::new();
+    let mut loading_langs: HashSet<String> = HashSet::new();
+    let mut engine_errors: HashMap<String, String> = HashMap::new();
+    let spawn_engine_load = |lang: &str,
+                             m_dir: &Path,
+                             lib_p: Option<&Path>,
+                             tx: &mpsc::Sender<(String, Result<Engine, String>)>,
+                             loading: &mut HashSet<String>,
+                             errors: &mut HashMap<String, String>| {
+        if !loading.insert(lang.to_string()) {
+            return;
+        }
+        errors.remove(lang);
+        let m_dir = m_dir.to_path_buf();
+        let lib_p = lib_p.map(|p| p.to_path_buf());
+        let lang_s = lang.to_string();
+        let tx = tx.clone();
+        storage::log_line(&format!("[engine] بدء تحميل نموذج '{}'", lang_s));
         std::thread::Builder::new()
-            .name("mumli-loader".into())
+            .name(format!("mumli-load-{}", lang_s))
             .spawn(move || {
-                let res = load_engine(&m_dir, lib_p.as_deref(), &init_lang);
-                let _ = tx.send((init_lang, res));
+                let t0 = Instant::now();
+                let res = load_engine(&m_dir, lib_p.as_deref(), &lang_s);
+                match &res {
+                    Ok(_) => storage::log_line(&format!(
+                        "[engine] تم تحميل '{}' خلال {:.2}s",
+                        lang_s,
+                        t0.elapsed().as_secs_f64()
+                    )),
+                    Err(e) => storage::log_line(&format!(
+                        "[engine] فشل تحميل '{}': {}",
+                        lang_s, e
+                    )),
+                }
+                let _ = tx.send((lang_s, res));
             })
             .ok();
-    }
+    };
+    let startup_lang = if settings.mode == "code" {
+        "en".to_string()
+    } else {
+        settings.lang.clone()
+    };
+    spawn_engine_load(
+        &startup_lang,
+        &args.models,
+        args.lib.as_deref(),
+        &eng_tx,
+        &mut loading_langs,
+        &mut engine_errors,
+    );
 
     let mut router = Router::new(&settings, ddir.clone());
     let mut active_mic: Option<win32::MicCapture> = None;
@@ -390,6 +463,9 @@ fn run_windows_tray(args: Args) -> i32 {
     let mut rec_started: Option<Instant> = None;
     let mut target_hwnd: usize = 0;
     let mut file_cancel: Option<Arc<AtomicBool>> = None;
+    let mut file_job_seq: u64 = 0;
+    let active_file_job = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut pending_actions: Vec<ui::UiAction> = Vec::new();
     let mut last_ui_sync = Instant::now();
     let mut running = true;
 
@@ -417,28 +493,45 @@ fn run_windows_tray(args: Args) -> i32 {
     while running {
         // استلام أي نموذج اكتمل تحميله في الخلفية
         while let Ok((lang, res)) = eng_rx.try_recv() {
+            loading_langs.remove(&lang);
+            let live_need = if router.mode == "code" { "en" } else { settings.lang.as_str() };
             match res {
                 Ok(eng) => {
-                    engines.insert(lang, eng);
+                    engine_errors.remove(&lang);
+                    engines.insert(lang.clone(), Arc::new(eng));
                     let ram = win32::process_ram_mb();
+                    let ready_now = engines.contains_key(live_need);
+                    storage::log_line(&format!(
+                        "[engine] '{}' جاهز في الذاكرة (RAM={}MB, ready_for_live={})",
+                        lang, ram, ready_now
+                    ));
                     ui::win_gdiplus::update_state(|u| {
-                        u.engine_ready = true;
+                        u.engine_ready = ready_now;
+                        if ready_now {
+                            u.engine_error.clear();
+                        }
                         u.ram_mb = ram;
                         u.toast = None;
                     });
                 }
                 Err(e) => {
+                    storage::log_line(&format!("[engine] عرض خطأ '{}': {}", lang, e));
+                    engine_errors.insert(lang.clone(), e.clone());
                     tray.notify("تعذّر تحميل المحرّك", &e);
-                    ui::win_gdiplus::update_state(|u| {
-                        u.engine_ready = false;
-                        u.toast = Some(format!("تعذّر تحميل المحرّك: {}", lib_name()));
-                    });
+                    if lang == live_need || engines.is_empty() {
+                        let e_ui = e.clone();
+                        ui::win_gdiplus::update_state(|u| {
+                            u.engine_ready = false;
+                            u.engine_error = e_ui.clone();
+                            u.toast = Some(e_ui);
+                        });
+                    }
                 }
             }
         }
 
-        // جمع أحداث الـ tray والواجهة في قائمة موحّدة
-        let mut actions: Vec<ui::UiAction> = Vec::new();
+        // جمع أحداث الـ tray والواجهة في قائمة موحّدة (شاملة أي أحداث مؤجّلة)
+        let mut actions: Vec<ui::UiAction> = std::mem::take(&mut pending_actions);
         while let Ok(a) = ui_rx.try_recv() {
             actions.push(a);
         }
@@ -492,6 +585,33 @@ fn run_windows_tray(args: Args) -> i32 {
                         });
                         tray.notify("انتهى الإملاء", &format!("كُتب {} حرف", chars));
                     } else {
+                        let need_lang = if router.mode == "code" { "en" } else { settings.lang.as_str() };
+                        if !engines.contains_key(need_lang) {
+                            let msg = if let Some(err) = engine_errors.get(need_lang) {
+                                format!("لا يمكن بدء الإملاء: {}", err)
+                            } else {
+                                spawn_engine_load(
+                                    need_lang,
+                                    &args.models,
+                                    args.lib.as_deref(),
+                                    &eng_tx,
+                                    &mut loading_langs,
+                                    &mut engine_errors,
+                                );
+                                format!("جارٍ تحميل نموذج ({}) — انتظر ثوانٍ ثم حاول مرة أخرى", need_lang)
+                            };
+                            storage::log_line(&format!("[live] رفض البدء: {}", msg));
+                            let err_state = engine_errors.contains_key(need_lang);
+                            ui::win_gdiplus::update_state(|u| {
+                                u.engine_ready = false;
+                                if err_state {
+                                    u.engine_error = msg.clone();
+                                }
+                                u.toast = Some(msg.clone());
+                            });
+                            tray.notify("الإملاء غير جاهز", &msg);
+                            continue;
+                        }
                         let fg = win32::get_foreground();
                         if fg != 0 && !win32::is_own(fg) && !win32::is_shell(fg) {
                             target_hwnd = fg;
@@ -501,6 +621,10 @@ fn run_windows_tray(args: Args) -> i32 {
                             .map(|p| p.name.to_string())
                             .unwrap_or_else(|| "عام".into());
                         router.reset_session();
+                        storage::log_line(&format!(
+                            "[live] بدء تسجيل: lang={} mode={} target='{}' hwnd={}",
+                            need_lang, router.mode, tgt_title, target_hwnd
+                        ));
                         let (tx, rx) = mpsc::channel::<Vec<f32>>();
                         match win32::MicCapture::start(tx) {
                             Ok(mic) => {
@@ -513,6 +637,7 @@ fn run_windows_tray(args: Args) -> i32 {
                                 }
                                 ui::win_gdiplus::update_state(|u| {
                                     u.recording = true;
+                                    u.engine_error.clear();
                                     u.elapsed_secs = 0;
                                     u.level = 0.0;
                                     u.committed_text.clear();
@@ -524,8 +649,13 @@ fn run_windows_tray(args: Args) -> i32 {
                                 tray.notify("بدأ الإملاء", "تكلّم الآن…");
                             }
                             Err(e) => {
+                                storage::log_line(&format!("[live] فشل المايك: {}", e));
                                 tray.notify("تعذّر فتح المايك", &e);
-                                ui::win_gdiplus::update_state(|u| u.toast = Some(e));
+                                let e_ui = e.clone();
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.engine_error = e_ui.clone();
+                                    u.toast = Some(e_ui);
+                                });
                             }
                         }
                     }
@@ -575,23 +705,55 @@ fn run_windows_tray(args: Args) -> i32 {
                     router.mode = m.to_string();
                     router.cancel_pending();
                     tray.set_mode(m);
-                    refresh_ui_settings(&settings, Some("تم تغيير الوضع"));
+                    let need = if m == "code" { "en" } else { settings.lang.as_str() };
+                    let ready = engines.contains_key(need);
+                    if !ready {
+                        spawn_engine_load(
+                            need,
+                            &args.models,
+                            args.lib.as_deref(),
+                            &eng_tx,
+                            &mut loading_langs,
+                            &mut engine_errors,
+                        );
+                    }
+                    let err_msg = engine_errors.get(need).cloned().unwrap_or_default();
+                    ui::win_gdiplus::update_state(|u| {
+                        u.engine_ready = ready;
+                        u.engine_error = err_msg;
+                    });
+                    refresh_ui_settings(
+                        &settings,
+                        Some(if ready {
+                            "تم تغيير الوضع"
+                        } else {
+                            "جارٍ تحميل نموذج اللغة للوضع الجديد..."
+                        }),
+                    );
                 }
                 ui::UiAction::SetLang(l) => {
                     settings.lang = l.to_string();
                     settings.save_patch();
                     router.lang = l.to_string();
-                    if !engines.contains_key(l) {
-                        let m_dir = args.models.clone();
-                        let lib_p = args.lib.clone();
-                        let lang_s = l.to_string();
-                        let tx = eng_tx.clone();
+                    let ready = engines.contains_key(l);
+                    if !ready {
+                        spawn_engine_load(
+                            l,
+                            &args.models,
+                            args.lib.as_deref(),
+                            &eng_tx,
+                            &mut loading_langs,
+                            &mut engine_errors,
+                        );
                         ui::win_gdiplus::update_state(|u| {
+                            u.engine_ready = false;
+                            u.engine_error.clear();
                             u.toast = Some("جارٍ تحميل نموذج اللغة...".into());
                         });
-                        std::thread::spawn(move || {
-                            let res = load_engine(&m_dir, lib_p.as_deref(), &lang_s);
-                            let _ = tx.send((lang_s, res));
+                    } else {
+                        ui::win_gdiplus::update_state(|u| {
+                            u.engine_ready = true;
+                            u.engine_error.clear();
                         });
                     }
                     refresh_ui_settings(&settings, None);
@@ -621,10 +783,15 @@ fn run_windows_tray(args: Args) -> i32 {
                     refresh_ui_settings(&settings, None);
                 }
                 ui::UiAction::PickFile => {
+                    storage::log_line("[file] تم الضغط على اختيار ملف");
                     if let Some(path) = win32::open_audio_file_dialog() {
                         if let Some(c) = file_cancel.take() {
                             c.store(true, Ordering::Relaxed);
                         }
+                        file_job_seq += 1;
+                        let my_job = file_job_seq;
+                        active_file_job.store(my_job, Ordering::SeqCst);
+                        let job_tracker = active_file_job.clone();
                         let cancel = Arc::new(AtomicBool::new(false));
                         file_cancel = Some(cancel.clone());
                         let fname = path
@@ -632,12 +799,23 @@ fn run_windows_tray(args: Args) -> i32 {
                             .and_then(|s| s.to_str())
                             .unwrap_or("file")
                             .to_string();
+                        let fsize = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        storage::log_line(&format!(
+                            "[file] بدء مهمة #{}: path='{}' size={}B lang={} dialect={} speed={}",
+                            my_job,
+                            path.display(),
+                            fsize,
+                            settings.lang,
+                            settings.dialect,
+                            settings.speed
+                        ));
                         ui::win_gdiplus::update_state(|u| {
                             u.tab = ui::Tab::File;
                             u.file_phase = "working".into();
-                            u.file_name = fname;
+                            u.file_name = format!("{} (فك الترميز...)", fname);
                             u.file_progress = 0.05;
                             u.file_error.clear();
+                            u.toast = None;
                         });
                         let models_dir = args.models.clone();
                         let lib_p = args.lib.clone();
@@ -645,75 +823,133 @@ fn run_windows_tray(args: Args) -> i32 {
                         let dialect = settings.dialect.clone();
                         let speed = settings.speed.clone();
                         let hw = settings.hotwords.clone();
+                        let reused_eng = if active_mic.is_none() {
+                            engines.get(&lang).cloned()
+                        } else {
+                            None
+                        };
                         std::thread::Builder::new()
                             .name("mumli-file-asr".into())
                             .spawn(move || {
+                                let is_stale = || {
+                                    cancel.load(Ordering::Relaxed)
+                                        || job_tracker.load(Ordering::SeqCst) != my_job
+                                };
+                                let fail_file = |err: String| {
+                                    storage::log_line(&format!("[file] فشل #{}: {}", my_job, err));
+                                    if !is_stale() {
+                                        let e_ui = err.clone();
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.file_phase = "error".into();
+                                            u.file_progress = 0.0;
+                                            u.file_error = e_ui.clone();
+                                            u.toast = Some(e_ui);
+                                        });
+                                    }
+                                };
+                                let t_dec = Instant::now();
                                 let pcm = match audio::load_audio(&path) {
-                                    Ok(p) => p,
+                                    Ok(p) => {
+                                        storage::log_line(&format!(
+                                            "[file] فك الترميز نجح #{}: {:.1}s صوت ({} عيّنة) في {:.2}s",
+                                            my_job,
+                                            p.len() as f64 / SAMPLE_RATE as f64,
+                                            p.len(),
+                                            t_dec.elapsed().as_secs_f64()
+                                        ));
+                                        p
+                                    }
                                     Err(e) => {
-                                        ui::win_gdiplus::update_state(|u| {
-                                            u.file_phase = "idle".into();
-                                            u.toast = Some(e);
-                                        });
+                                        fail_file(e);
                                         return;
                                     }
                                 };
-                                let eng = match load_engine(&models_dir, lib_p.as_deref(), &lang) {
-                                    Ok(e) => e,
-                                    Err(e) => {
-                                        ui::win_gdiplus::update_state(|u| {
-                                            u.file_phase = "idle".into();
-                                            u.toast = Some(e);
-                                        });
-                                        return;
+                                if is_stale() {
+                                    return;
+                                }
+                                let eng_arc = if let Some(e) = reused_eng {
+                                    storage::log_line(&format!("[file] إعادة استخدام نموذج '{}' المحمّل", lang));
+                                    e
+                                } else {
+                                    let fn_load = fname.clone();
+                                    ui::win_gdiplus::update_state(|u| {
+                                        u.file_name = format!("{} (تحميل النموذج...)", fn_load);
+                                        u.file_progress = 0.1;
+                                    });
+                                    match load_engine(&models_dir, lib_p.as_deref(), &lang) {
+                                        Ok(e) => Arc::new(e),
+                                        Err(e) => {
+                                            fail_file(e);
+                                            return;
+                                        }
                                     }
                                 };
+                                if is_stale() {
+                                    return;
+                                }
+                                let fn_run = fname.clone();
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.file_name = fn_run;
+                                    u.file_progress = 0.15;
+                                });
                                 let langs = resolve_langs(&lang, Some(&dialect));
                                 let beam = effective_beam(
                                     &speed,
                                     if hw.is_empty() { None } else { Some(&hw) },
                                 );
-                                let res = eng.transcribe(
+                                let t_asr = Instant::now();
+                                let res = eng_arc.transcribe(
                                     &pcm,
                                     langs.as_deref(),
                                     beam,
                                     if hw.is_empty() { None } else { Some(&hw) },
                                     |p| {
-                                        if !cancel.load(Ordering::Relaxed) {
-                                            ui::win_gdiplus::update_state(|u| u.file_progress = p);
+                                        if !is_stale() {
+                                            let prog = 0.15 + p * 0.85;
+                                            ui::win_gdiplus::update_state(|u| u.file_progress = prog);
                                         }
                                     },
                                 );
-                                if cancel.load(Ordering::Relaxed) {
+                                if is_stale() {
                                     return;
                                 }
                                 match res {
                                     Ok(text) => {
-                                        ui::win_gdiplus::update_state(|u| {
-                                            u.file_phase = "done".into();
-                                            u.file_progress = 1.0;
-                                            u.file_text = text;
-                                            u.toast = Some("✓ اكتمل تفريغ الملف".into());
-                                        });
+                                        storage::log_line(&format!(
+                                            "[file] اكتمل #{}: {} حرف في {:.2}s",
+                                            my_job,
+                                            text.chars().count(),
+                                            t_asr.elapsed().as_secs_f64()
+                                        ));
+                                        if text.trim().is_empty() {
+                                            fail_file("لم يُلتقط كلام واضح في الملف — تحقّق من اللغة المختارة ومستوى الصوت.".into());
+                                        } else {
+                                            ui::win_gdiplus::update_state(|u| {
+                                                u.file_phase = "done".into();
+                                                u.file_progress = 1.0;
+                                                u.file_error.clear();
+                                                u.file_text = text;
+                                                u.toast = Some("✓ اكتمل تفريغ الملف".into());
+                                            });
+                                        }
                                     }
-                                    Err(e) => {
-                                        ui::win_gdiplus::update_state(|u| {
-                                            u.file_phase = "idle".into();
-                                            u.toast = Some(e);
-                                        });
-                                    }
+                                    Err(e) => fail_file(e),
                                 }
                             })
                             .ok();
+                    } else {
+                        storage::log_line("[file] أُلغي حوار اختيار الملف");
                     }
                 }
                 ui::UiAction::CancelFile => {
+                    active_file_job.fetch_add(1, Ordering::SeqCst);
                     if let Some(c) = file_cancel.take() {
                         c.store(true, Ordering::Relaxed);
                     }
                     ui::win_gdiplus::update_state(|u| {
                         u.file_phase = "idle".into();
                         u.file_progress = 0.0;
+                        u.file_error.clear();
                         u.toast = Some("تم إلغاء التفريغ".into());
                     });
                 }
@@ -772,7 +1008,36 @@ fn run_windows_tray(args: Args) -> i32 {
         // معالجة البث الحيّ من الميكروفون
         if let Some(ref rx) = audio_rx {
             let lang = if router.mode == "code" { "en" } else { settings.lang.as_str() };
-            if let Some(eng) = engines.get(lang) {
+            let Some(eng) = engines.get(lang).cloned() else {
+                let msg = if let Some(err) = engine_errors.get(lang) {
+                    err.clone()
+                } else {
+                    spawn_engine_load(
+                        lang,
+                        &args.models,
+                        args.lib.as_deref(),
+                        &eng_tx,
+                        &mut loading_langs,
+                        &mut engine_errors,
+                    );
+                    format!("جارٍ تحميل نموذج ({})...", lang)
+                };
+                if let Some(mic) = active_mic.take() {
+                    mic.stop();
+                }
+                audio_rx = None;
+                rec_started = None;
+                tray.set_recording(false);
+                storage::log_line(&format!("[live] توقف مؤقت لعدم جاهزية '{}': {}", lang, msg));
+                ui::win_gdiplus::update_state(|u| {
+                    u.recording = false;
+                    u.level = 0.0;
+                    u.engine_ready = false;
+                    u.toast = Some(msg);
+                });
+                continue;
+            };
+            {
                 let hw_opt = merge_hotwords(
                     &[Some(settings.hotwords.as_str()), Some(commands::context_hints(&router.mode))],
                     128,
@@ -783,157 +1048,215 @@ fn run_windows_tray(args: Args) -> i32 {
                     if settings.hotwords.is_empty() { None } else { Some(&settings.hotwords) },
                 );
                 let low_cpu = default_low_cpu(&settings.speed);
-                if let Ok(sess) = eng.create_session(langs.as_deref(), beam, low_cpu, hw_opt.as_deref()) {
-                    let mut current_mode = router.mode.clone();
-                    let mut current_lang = settings.lang.clone();
-                    while active_mic.is_some() {
-                        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
-                            let lvl = calc_rms_level(&chunk);
-                            let mut partial_opt: Option<String> = None;
-                            for ev in sess.push(&chunk) {
-                                if ev.kind == "partial" {
-                                    partial_opt = Some(ev.text);
-                                } else if ev.kind == "commit" && !ev.text.is_empty() {
-                                    let fg = win32::get_foreground();
-                                    if (fg == 0 || win32::is_own(fg)) && win32::exists(target_hwnd) {
-                                        win32::restore(target_hwnd);
-                                    }
-                                    let title = win32::get_title(win32::get_foreground());
-                                    if let Some(eff) = router.handle_text(&ev.text, &title) {
-                                        match eff {
-                                            RouterSideEffect::SetMode(m) => {
-                                                settings.mode = m.into();
-                                                router.mode = m.into();
-                                                tray.set_mode(m);
-                                            }
-                                            RouterSideEffect::SetLang(l) => {
-                                                settings.lang = l.into();
-                                                router.lang = l.into();
-                                            }
-                                            RouterSideEffect::StopDictation => {
-                                                if let Some(mic) = active_mic.take() {
-                                                    mic.stop();
-                                                }
-                                                tray.set_recording(false);
-                                                if settings.beep {
-                                                    win32::play_chime(false);
-                                                }
-                                                break;
-                                            }
-                                            RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
-                                        }
-                                    }
-                                    partial_opt = Some(String::new());
-                                }
-                            }
-                            let secs = rec_started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
-                            let committed = router.typed_text.clone();
-                            let ram = win32::process_ram_mb();
-                            ui::win_gdiplus::update_state(|u| {
-                                u.level = lvl;
-                                u.elapsed_secs = secs;
-                                u.committed_text = committed;
-                                if let Some(p) = partial_opt {
-                                    u.partial_text = p;
-                                }
-                                u.ram_mb = ram;
-                            });
+                storage::log_line(&format!(
+                    "[live] إنشاء جلسة: lang={} langs={:?} beam={} low_cpu={} hw_len={}",
+                    lang,
+                    langs,
+                    beam,
+                    low_cpu,
+                    hw_opt.as_ref().map(|s| s.len()).unwrap_or(0)
+                ));
+                match eng.create_session(langs.as_deref(), beam, low_cpu, hw_opt.as_deref()) {
+                    Err(e) => {
+                        storage::log_line(&format!("[live] فشل إنشاء جلسة البث: {}", e));
+                        if let Some(mic) = active_mic.take() {
+                            mic.stop();
                         }
-                        if let Some(eff) = router.tick() {
-                            match eff {
-                                RouterSideEffect::SetMode(m) => {
-                                    settings.mode = m.into();
-                                    router.mode = m.into();
-                                    tray.set_mode(m);
-                                }
-                                RouterSideEffect::SetLang(l) => {
-                                    settings.lang = l.into();
-                                    router.lang = l.into();
-                                }
-                                RouterSideEffect::StopDictation => {
-                                    if let Some(mic) = active_mic.take() {
-                                        mic.stop();
-                                    }
-                                    tray.set_recording(false);
-                                    break;
-                                }
-                                RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
-                            }
-                        }
-                        while let Ok(a) = ui_rx.try_recv() {
-                            if matches!(a, ui::UiAction::ToggleRecording | ui::UiAction::CancelRecording) {
-                                if let Some(mic) = active_mic.take() {
-                                    mic.stop();
-                                }
-                                tray.set_recording(false);
-                                if matches!(a, ui::UiAction::ToggleRecording) && settings.beep {
-                                    win32::play_chime(false);
-                                }
-                            }
-                        }
-                        while let Ok(ev) = ev_rx.try_recv() {
-                            match ev {
-                                win32::TrayEvent::Toggle => {
-                                    if let Some(mic) = active_mic.take() {
-                                        mic.stop();
-                                    }
-                                    tray.set_recording(false);
-                                    if settings.beep {
-                                        win32::play_chime(false);
-                                    }
-                                }
-                                win32::TrayEvent::Mode(m) => {
-                                    settings.mode = m.into();
-                                    settings.save_patch();
-                                    router.mode = m.into();
-                                    tray.set_mode(m);
-                                }
-                                win32::TrayEvent::Lang(l) => {
-                                    settings.lang = l.into();
-                                    settings.save_patch();
-                                    router.lang = l.into();
-                                }
-                                win32::TrayEvent::OpenWindow => ui::win_gdiplus::show_window(),
-                                win32::TrayEvent::Quit => {
-                                    if let Some(mic) = active_mic.take() {
-                                        mic.stop();
-                                    }
-                                    running = false;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if router.mode != current_mode || settings.lang != current_lang {
-                            current_mode = router.mode.clone();
-                            current_lang = settings.lang.clone();
-                            break;
-                        }
-                    }
-                    // تصريف آخر ما تبقّى من المحرّك قبل إغلاق الجلسة
-                    for ev in sess.finish() {
-                        if ev.kind == "commit" && !ev.text.is_empty() {
-                            router.write_text(&ev.text);
-                        }
-                    }
-                    if active_mic.is_none() {
                         audio_rx = None;
                         rec_started = None;
-                        if !router.typed_text.is_empty() {
-                            storage::append_history(&ddir, &router.typed_text);
-                        }
-                        let hist = storage::load_history(&ddir);
-                        let committed = router.typed_text.clone();
-                        let chars = router.typed_chars;
+                        tray.set_recording(false);
+                        let e_ui = e.clone();
                         ui::win_gdiplus::update_state(|u| {
                             u.recording = false;
                             u.level = 0.0;
-                            u.elapsed_secs = 0;
-                            u.committed_text = committed;
-                            u.partial_text.clear();
-                            u.history = hist;
-                            u.toast = Some(format!("تم الإيقاف · كُتب {} حرف", chars));
+                            u.engine_error = e_ui.clone();
+                            u.toast = Some(e_ui);
                         });
-                        tray.notify("انتهى الإملاء", &format!("كُتب {} حرف", chars));
+                    }
+                    Ok(sess) => {
+                        let mut current_mode = router.mode.clone();
+                        let mut current_lang = settings.lang.clone();
+                        let mut logged_chunk = false;
+                        let mut logged_ev = false;
+                        while active_mic.is_some() {
+                            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
+                                let lvl = calc_rms_level(&chunk);
+                                if !logged_chunk {
+                                    logged_chunk = true;
+                                    let peak = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                                    storage::log_line(&format!(
+                                        "[live] استُلمت أول حزمة: {} عيّنة rms_level={:.3} peak={:.4}",
+                                        chunk.len(),
+                                        lvl,
+                                        peak
+                                    ));
+                                }
+                                let mut partial_opt: Option<String> = None;
+                                for ev in sess.push(&chunk) {
+                                    if !logged_ev && !ev.text.is_empty() {
+                                        logged_ev = true;
+                                        storage::log_line(&format!(
+                                            "[live] أول حدث ({}): len={} text='{}'",
+                                            ev.kind,
+                                            ev.text.chars().count(),
+                                            ev.text.chars().take(40).collect::<String>()
+                                        ));
+                                    }
+                                    if ev.kind == "partial" {
+                                        partial_opt = Some(ev.text);
+                                    } else if ev.kind == "commit" && !ev.text.is_empty() {
+                                        let fg = win32::get_foreground();
+                                        if target_hwnd != 0
+                                            && (fg == 0 || win32::is_own(fg))
+                                            && win32::exists(target_hwnd)
+                                        {
+                                            win32::restore(target_hwnd);
+                                        }
+                                        let title = win32::get_title(win32::get_foreground());
+                                        storage::log_line(&format!(
+                                            "[live] commit: len={} target='{}'",
+                                            ev.text.chars().count(),
+                                            title
+                                        ));
+                                        if let Some(eff) = router.handle_text(&ev.text, &title) {
+                                            match eff {
+                                                RouterSideEffect::SetMode(m) => {
+                                                    settings.mode = m.into();
+                                                    router.mode = m.into();
+                                                    tray.set_mode(m);
+                                                }
+                                                RouterSideEffect::SetLang(l) => {
+                                                    settings.lang = l.into();
+                                                    router.lang = l.into();
+                                                }
+                                                RouterSideEffect::StopDictation => {
+                                                    if let Some(mic) = active_mic.take() {
+                                                        mic.stop();
+                                                    }
+                                                    tray.set_recording(false);
+                                                    if settings.beep {
+                                                        win32::play_chime(false);
+                                                    }
+                                                    break;
+                                                }
+                                                RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
+                                            }
+                                        }
+                                        partial_opt = Some(String::new());
+                                    }
+                                }
+                                let secs = rec_started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+                                let committed = router.typed_text.clone();
+                                let ram = win32::process_ram_mb();
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.level = lvl;
+                                    u.elapsed_secs = secs;
+                                    u.committed_text = committed;
+                                    if let Some(p) = partial_opt {
+                                        u.partial_text = p;
+                                    }
+                                    u.ram_mb = ram;
+                                });
+                            }
+                            if let Some(eff) = router.tick() {
+                                match eff {
+                                    RouterSideEffect::SetMode(m) => {
+                                        settings.mode = m.into();
+                                        router.mode = m.into();
+                                        tray.set_mode(m);
+                                    }
+                                    RouterSideEffect::SetLang(l) => {
+                                        settings.lang = l.into();
+                                        router.lang = l.into();
+                                    }
+                                    RouterSideEffect::StopDictation => {
+                                        if let Some(mic) = active_mic.take() {
+                                            mic.stop();
+                                        }
+                                        tray.set_recording(false);
+                                        break;
+                                    }
+                                    RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
+                                }
+                            }
+                            while let Ok(a) = ui_rx.try_recv() {
+                                if matches!(a, ui::UiAction::ToggleRecording | ui::UiAction::CancelRecording) {
+                                    if let Some(mic) = active_mic.take() {
+                                        mic.stop();
+                                    }
+                                    tray.set_recording(false);
+                                    if matches!(a, ui::UiAction::ToggleRecording) && settings.beep {
+                                        win32::play_chime(false);
+                                    }
+                                } else {
+                                    pending_actions.push(a);
+                                }
+                            }
+                            while let Ok(ev) = ev_rx.try_recv() {
+                                match ev {
+                                    win32::TrayEvent::Toggle => {
+                                        if let Some(mic) = active_mic.take() {
+                                            mic.stop();
+                                        }
+                                        tray.set_recording(false);
+                                        if settings.beep {
+                                            win32::play_chime(false);
+                                        }
+                                    }
+                                    win32::TrayEvent::Mode(m) => {
+                                        settings.mode = m.into();
+                                        settings.save_patch();
+                                        router.mode = m.into();
+                                        tray.set_mode(m);
+                                    }
+                                    win32::TrayEvent::Lang(l) => {
+                                        settings.lang = l.into();
+                                        settings.save_patch();
+                                        router.lang = l.into();
+                                    }
+                                    win32::TrayEvent::OpenWindow => ui::win_gdiplus::show_window(),
+                                    win32::TrayEvent::Quit => {
+                                        if let Some(mic) = active_mic.take() {
+                                            mic.stop();
+                                        }
+                                        running = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if router.mode != current_mode || settings.lang != current_lang {
+                                current_mode = router.mode.clone();
+                                current_lang = settings.lang.clone();
+                                break;
+                            }
+                        }
+                        // تصريف آخر ما تبقّى من المحرّك قبل إغلاق الجلسة
+                        for ev in sess.finish() {
+                            if ev.kind == "commit" && !ev.text.is_empty() {
+                                router.write_text(&ev.text);
+                            }
+                        }
+                        if active_mic.is_none() {
+                            audio_rx = None;
+                            rec_started = None;
+                            if !router.typed_text.is_empty() {
+                                storage::append_history(&ddir, &router.typed_text);
+                            }
+                            let hist = storage::load_history(&ddir);
+                            let committed = router.typed_text.clone();
+                            let chars = router.typed_chars;
+                            storage::log_line(&format!("[live] انتهى الإملاء · كُتب {} حرف", chars));
+                            ui::win_gdiplus::update_state(|u| {
+                                u.recording = false;
+                                u.level = 0.0;
+                                u.elapsed_secs = 0;
+                                u.committed_text = committed;
+                                u.partial_text.clear();
+                                u.history = hist;
+                                u.toast = Some(format!("تم الإيقاف · كُتب {} حرف", chars));
+                            });
+                            tray.notify("انتهى الإملاء", &format!("كُتب {} حرف", chars));
+                        }
                     }
                 }
             }
@@ -998,6 +1321,12 @@ fn run_screenshots(out_dir: &Path) -> i32 {
             u.file_phase = "working".into();
             u.file_name = "meeting_2026.mp3".into();
             u.file_progress = 0.64;
+        })),
+        ("after_file_error.png", Box::new(|u| {
+            u.tab = ui::Tab::File;
+            u.dark = true;
+            u.file_phase = "error".into();
+            u.file_error = "لا يمكن تفريغ ملف .mp3 لأن ffmpeg غير مثبّت. حوّل الملف إلى WAV أو ضع ffmpeg.exe بجانب البرنامج.".into();
         })),
         ("after_settings.png", Box::new(|u| { u.tab = ui::Tab::Settings; u.dark = true; })),
         ("after_guide.png", Box::new(|u| { u.tab = ui::Tab::Guide; u.dark = true; })),
@@ -1113,5 +1442,54 @@ mod tests {
             user_commands::detect_profile("main.py - Visual Studio Code").map(|p| p.name),
             Some("برمجة")
         );
+    }
+
+    #[test]
+    fn test_wav_decoder_formats() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 6).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes());
+        wav.extend_from_slice(&24u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&6u32.to_le_bytes());
+        wav.extend_from_slice(&[0x00, 0x00, 0x40, 0x00, 0x00, 0xC0]);
+        let pcm = audio::decode_wav_bytes(&wav).unwrap();
+        assert_eq!(pcm.len(), 2);
+        assert!((pcm[0] - 0.5).abs() < 0.01);
+        assert!((pcm[1] + 0.5).abs() < 0.01);
+
+        let mut ext = Vec::new();
+        ext.extend_from_slice(b"RIFF");
+        ext.extend_from_slice(&(60u32 + 4).to_le_bytes());
+        ext.extend_from_slice(b"WAVEfmt ");
+        ext.extend_from_slice(&40u32.to_le_bytes());
+        ext.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        ext.extend_from_slice(&1u16.to_le_bytes());
+        ext.extend_from_slice(&16000u32.to_le_bytes());
+        ext.extend_from_slice(&32000u32.to_le_bytes());
+        ext.extend_from_slice(&2u16.to_le_bytes());
+        ext.extend_from_slice(&16u16.to_le_bytes());
+        ext.extend_from_slice(&22u16.to_le_bytes());
+        ext.extend_from_slice(&16u16.to_le_bytes());
+        ext.extend_from_slice(&4u32.to_le_bytes());
+        ext.extend_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ]);
+        ext.extend_from_slice(b"data");
+        ext.extend_from_slice(&4u32.to_le_bytes());
+        ext.extend_from_slice(&16384i16.to_le_bytes());
+        ext.extend_from_slice(&(-16384i16).to_le_bytes());
+        let pcm2 = audio::decode_wav_bytes(&ext).unwrap();
+        assert_eq!(pcm2.len(), 2);
+        assert!((pcm2[0] - 0.5).abs() < 0.01);
+        assert!((pcm2[1] + 0.5).abs() < 0.01);
     }
 }

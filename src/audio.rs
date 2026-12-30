@@ -12,21 +12,37 @@ pub fn load_audio(path: &Path) -> Result<Vec<f32>, String> {
     if !path.is_file() {
         return Err(format!("الملف غير موجود: {}", path.display()));
     }
-    if path
+    let is_wav_ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        && let Ok(pcm) = decode_wav(path)
-    {
-        return Ok(pcm);
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    let is_riff_wav = is_wav_ext || looks_like_wav(path);
+    if is_riff_wav {
+        return decode_wav(path);
     }
     decode_with_ffmpeg(path)
 }
 
+fn looks_like_wav(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE"
+}
+
 pub fn decode_wav(path: &Path) -> Result<Vec<f32>, String> {
     let data = std::fs::read(path).map_err(|e| format!("تعذرت قراءة الملف: {}", e))?;
+    decode_wav_bytes(&data)
+}
+
+pub fn decode_wav_bytes(data: &[u8]) -> Result<Vec<f32>, String> {
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return Err("ليس ملف WAV قياسي".into());
+        return Err("ليس ملف WAV قياسي (RIFF/WAVE).".into());
     }
     let mut pos = 12usize;
     let mut audio_format = 1u16;
@@ -52,6 +68,19 @@ pub fn decode_wav(path: &Path) -> Result<Vec<f32>, String> {
             ])
             .max(1);
             bits_per_sample = u16::from_le_bytes([data[pos + 14], data[pos + 15]]);
+            // WAVE_FORMAT_EXTENSIBLE (0xFFFE): قراءة الصيغة الفعلية من SubFormat GUID
+            if audio_format == 0xFFFE && end - pos >= 40 {
+                let sub = &data[pos + 24..pos + 40];
+                const KSDATAFORMAT_TAIL: [u8; 12] = [
+                    0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+                ];
+                if sub[4..16] == KSDATAFORMAT_TAIL {
+                    let sub_tag = u16::from_le_bytes([sub[0], sub[1]]);
+                    if sub_tag == 1 || sub_tag == 3 {
+                        audio_format = sub_tag;
+                    }
+                }
+            }
         } else if id == b"data" {
             raw_audio = &data[pos..end];
             break;
@@ -60,10 +89,17 @@ pub fn decode_wav(path: &Path) -> Result<Vec<f32>, String> {
     }
 
     if raw_audio.is_empty() {
-        return Err("ملف WAV بلا بيانات صوتية".into());
+        return Err("ملف WAV بلا بيانات صوتية.".into());
     }
     let ch = channels as usize;
     let mono: Vec<f32> = match (audio_format, bits_per_sample) {
+        (1, 8) => raw_audio
+            .chunks_exact(ch)
+            .map(|frame| {
+                let sum: f32 = frame.iter().map(|&b| (b as f32 - 128.0) / 128.0).sum();
+                sum / ch as f32
+            })
+            .collect(),
         (1, 16) => {
             let step = 2 * ch;
             raw_audio
@@ -73,6 +109,23 @@ pub fn decode_wav(path: &Path) -> Result<Vec<f32>, String> {
                     for c in 0..ch {
                         let v = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]);
                         sum += v as f32 / 32768.0;
+                    }
+                    sum / ch as f32
+                })
+                .collect()
+        }
+        (1, 24) => {
+            let step = 3 * ch;
+            raw_audio
+                .chunks_exact(step)
+                .map(|frame| {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        let b0 = frame[c * 3] as u32;
+                        let b1 = frame[c * 3 + 1] as u32;
+                        let b2 = frame[c * 3 + 2] as u32;
+                        let raw = ((b2 << 24) | (b1 << 16) | (b0 << 8)) as i32 >> 8;
+                        sum += raw as f32 / 8_388_608.0;
                     }
                     sum / ch as f32
                 })
@@ -115,7 +168,12 @@ pub fn decode_wav(path: &Path) -> Result<Vec<f32>, String> {
                 })
                 .collect()
         }
-        _ => return Err(format!("تنسيق WAV غير مدعوم: fmt={} bits={}", audio_format, bits_per_sample)),
+        _ => {
+            return Err(format!(
+                "تنسيق WAV غير مدعوم: fmt={} bits={} — حوّله إلى PCM 16-bit.",
+                audio_format, bits_per_sample
+            ));
+        }
     };
 
     if src_rate == SAMPLE_RATE {
@@ -144,7 +202,17 @@ pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> 
 }
 
 fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, String> {
-    let mut cmd = Command::new("ffmpeg");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+        .unwrap_or_else(|| "غير WAV".into());
+    let local_bin = crate::config::base_dir().join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+    let mut cmd = if local_bin.is_file() {
+        Command::new(local_bin)
+    } else {
+        Command::new("ffmpeg")
+    };
     cmd.args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -163,9 +231,12 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd
-        .output()
-        .map_err(|_| "لا يمكن قراءة الملف الصوتي (ملف غير WAV وffmpeg غير متوفر).".to_string())?;
+    let out = cmd.output().map_err(|_| {
+        format!(
+            "لا يمكن تفريغ ملف {} لأن ffmpeg غير مثبّت. حوّل الملف إلى WAV أو ضع ffmpeg.exe بجانب البرنامج.",
+            ext
+        )
+    })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("فشل فك الترميز بـ ffmpeg: {}", err));
