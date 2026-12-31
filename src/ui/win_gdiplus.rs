@@ -22,13 +22,25 @@ pub mod imp {
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_DROPFILES: u32 = 0x0233;
     const WM_USER_REFRESH: u32 = 0x0400 + 88;
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const LWA_ALPHA: u32 = 0x0000_0002;
     const SW_SHOW: i32 = 5;
+    const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_HIDE: i32 = 0;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+    const OVERLAY_W: i32 = 340;
+    const OVERLAY_H: i32 = 46;
 
     #[repr(C)]
     struct GdiplusStartupInput {
@@ -160,7 +172,20 @@ pub mod imp {
         fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
         fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+        fn LoadIconW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
         fn AdjustWindowRect(rc: *mut Rect, style: u32, menu: i32) -> i32;
+        fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: *mut c_void, key: u32, alpha: u8, flags: u32) -> i32;
+        fn SetWindowRgn(hwnd: *mut c_void, hrgn: *mut c_void, redraw: i32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragAcceptFiles(hwnd: *mut c_void, accept: i32);
+        fn DragQueryFileW(hdrop: *mut c_void, idx: u32, buf: *mut u16, cch: u32) -> u32;
+        fn DragFinish(hdrop: *mut c_void);
     }
 
     #[link(name = "gdi32")]
@@ -169,6 +194,7 @@ pub mod imp {
         fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
         fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
         fn BitBlt(dst: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, sx: i32, sy: i32, rop: u32) -> i32;
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> *mut c_void;
         fn DeleteObject(obj: *mut c_void) -> i32;
         fn DeleteDC(hdc: *mut c_void) -> i32;
     }
@@ -368,7 +394,9 @@ pub mod imp {
 
     static UI_STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
     static UI_TX: OnceLock<Mutex<Option<Sender<UiAction>>>> = OnceLock::new();
+    static DROP_TX: OnceLock<Mutex<Option<Sender<std::path::PathBuf>>>> = OnceLock::new();
     static UI_HWND: OnceLock<Mutex<usize>> = OnceLock::new();
+    static OVERLAY_HWND: OnceLock<Mutex<usize>> = OnceLock::new();
 
     pub fn update_state(f: impl FnOnce(&mut UiState)) {
         if let Some(m) = UI_STATE.get()
@@ -381,6 +409,28 @@ pub mod imp {
             && *h != 0
         {
             unsafe { PostMessageW(*h as *mut c_void, WM_USER_REFRESH, 0, 0) };
+        }
+        if let Some(om) = OVERLAY_HWND.get()
+            && let Ok(h) = om.lock()
+            && *h != 0
+        {
+            unsafe { PostMessageW(*h as *mut c_void, WM_USER_REFRESH, 0, 0) };
+        }
+    }
+
+    pub fn set_overlay_visible(show: bool) {
+        if let Some(om) = OVERLAY_HWND.get()
+            && let Ok(h) = om.lock()
+            && *h != 0
+        {
+            unsafe {
+                if show {
+                    ShowWindow(*h as *mut c_void, SW_SHOWNOACTIVATE);
+                    InvalidateRect(*h as *mut c_void, std::ptr::null(), 0);
+                } else {
+                    ShowWindow(*h as *mut c_void, SW_HIDE);
+                }
+            }
         }
     }
 
@@ -408,6 +458,12 @@ pub mod imp {
     }
 
     pub fn close_window() {
+        if let Some(om) = OVERLAY_HWND.get()
+            && let Ok(h) = om.lock()
+            && *h != 0
+        {
+            unsafe { PostMessageW(*h as *mut c_void, WM_DESTROY, 0, 0) };
+        }
         if let Some(hm) = UI_HWND.get()
             && let Ok(h) = hm.lock()
             && *h != 0
@@ -477,6 +533,43 @@ pub mod imp {
                 }
                 0
             }
+            WM_MOUSEWHEEL => {
+                let raw_delta = ((wp >> 16) & 0xFFFF) as i16;
+                let steps = if raw_delta > 0 { -2 } else { 2 };
+                let tab = UI_STATE
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .map(|st| st.tab);
+                let act = match tab {
+                    Some(crate::ui::Tab::File) => Some(UiAction::ScrollFile(steps)),
+                    Some(crate::ui::Tab::Live) => Some(UiAction::ScrollLive(steps)),
+                    _ => None,
+                };
+                if let Some(a) = act
+                    && let Some(tm) = UI_TX.get()
+                    && let Ok(g) = tm.lock()
+                    && let Some(tx) = g.as_ref()
+                {
+                    let _ = tx.send(a);
+                }
+                0
+            }
+            WM_DROPFILES => {
+                let hdrop = wp as *mut c_void;
+                let mut buf = [0u16; 1024];
+                let len = unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
+                if len > 0 {
+                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                    if let Some(dm) = DROP_TX.get()
+                        && let Ok(g) = dm.lock()
+                        && let Some(tx) = g.as_ref()
+                    {
+                        let _ = tx.send(std::path::PathBuf::from(s));
+                    }
+                }
+                unsafe { DragFinish(hdrop) };
+                0
+            }
             WM_USER_REFRESH => {
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 0
@@ -494,10 +587,59 @@ pub mod imp {
         }
     }
 
-    pub fn run_window_loop(initial: UiState, tx: Sender<UiAction>) {
+    unsafe extern "system" fn overlay_wndproc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+    ) -> isize {
+        match msg {
+            WM_PAINT => {
+                unsafe {
+                    let mut ps: PaintStruct = zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let w = OVERLAY_W;
+                    let h = OVERLAY_H;
+                    let mem = CreateCompatibleDC(hdc);
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    let old = SelectObject(mem, bmp);
+                    let mut g: *mut c_void = std::ptr::null_mut();
+                    GdipCreateFromHDC(mem, &mut g);
+                    GdipSetSmoothingMode(g, SMOOTHING_ANTI_ALIAS);
+                    GdipSetTextRenderingHint(g, TEXT_CLEAR_TYPE);
+                    let mut canvas = GdipCanvas { g };
+                    if let Some(m) = UI_STATE.get()
+                        && let Ok(st) = m.lock()
+                    {
+                        st.render_overlay(&mut canvas, w as f64, h as f64);
+                    }
+                    GdipDeleteGraphics(g);
+                    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, 0x00CC_0020);
+                    SelectObject(mem, old);
+                    DeleteObject(bmp);
+                    DeleteDC(mem);
+                    EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_USER_REFRESH => {
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    pub fn run_window_loop(
+        initial: UiState,
+        tx: Sender<UiAction>,
+        drop_tx: Sender<std::path::PathBuf>,
+    ) {
         let _ = UI_STATE.set(Mutex::new(initial));
         let _ = UI_TX.set(Mutex::new(Some(tx)));
+        let _ = DROP_TX.set(Mutex::new(Some(drop_tx)));
         unsafe {
+            SetProcessDPIAware();
             let mut token: usize = 0;
             let input = GdiplusStartupInput {
                 version: 1,
@@ -510,14 +652,15 @@ pub mod imp {
             let cls = to_wide("MumliRsGuiClass");
             let title = to_wide("مُملي للكمبيوتر — تفريغ صوتي وإملاء دون إنترنت");
             let hinst = GetModuleHandleW(std::ptr::null());
+            let hicon = LoadIconW(hinst, 1 as *const u16); // resource ID 1 من assets/mumli.rc
             let wc = WndClassW {
                 style: 0,
                 lpfn_wnd_proc: Some(wndproc),
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: hinst,
-                h_icon: std::ptr::null_mut(),
-                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512 as *const u16), // IDC_ARROW
+                h_icon: hicon,
+                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512 as *const u16),
                 hbr_background: std::ptr::null_mut(),
                 lpsz_menu_name: std::ptr::null(),
                 lpsz_class_name: cls.as_ptr(),
@@ -549,8 +692,55 @@ pub mod imp {
             if hwnd.is_null() {
                 return;
             }
+            if !hicon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, 0, hicon as isize); // ICON_SMALL
+                SendMessageW(hwnd, WM_SETICON, 1, hicon as isize); // ICON_BIG
+            }
+            DragAcceptFiles(hwnd, 1);
             let _ = UI_HWND.set(Mutex::new(hwnd as usize));
             ShowWindow(hwnd, SW_SHOW);
+
+            // إنشاء كبسولة Overlay العائمة غير السارقة للتركيز (WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+            let ov_cls = to_wide("MumliRsOverlayClass");
+            let ov_wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(overlay_wndproc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512 as *const u16),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: ov_cls.as_ptr(),
+            };
+            if RegisterClassW(&ov_wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
+                let scr_w = GetSystemMetrics(0).max(800);
+                let ov_x = (scr_w - OVERLAY_W) / 2;
+                let ov_y = 22;
+                let ov_hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                    ov_cls.as_ptr(),
+                    to_wide("Mumli HUD").as_ptr(),
+                    WS_POPUP,
+                    ov_x,
+                    ov_y,
+                    OVERLAY_W,
+                    OVERLAY_H,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    std::ptr::null_mut(),
+                );
+                if !ov_hwnd.is_null() {
+                    let rgn = CreateRoundRectRgn(0, 0, OVERLAY_W + 1, OVERLAY_H + 1, 22, 22);
+                    if !rgn.is_null() {
+                        SetWindowRgn(ov_hwnd, rgn, 1);
+                    }
+                    SetLayeredWindowAttributes(ov_hwnd, 0, 238, LWA_ALPHA);
+                    let _ = OVERLAY_HWND.set(Mutex::new(ov_hwnd as usize));
+                }
+            }
             let mut msg: Msg = zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);

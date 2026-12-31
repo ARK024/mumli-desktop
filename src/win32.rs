@@ -35,6 +35,7 @@ pub mod imp {
     pub const WM_NULL: u32 = 0x0000;
     pub const WM_COMMAND: u32 = 0x0111;
     pub const WM_DESTROY: u32 = 0x0002;
+    #[allow(dead_code)]
     pub const WM_QUIT: u32 = 0x0012;
     pub const WM_LBUTTONUP: u32 = 0x0202;
     pub const WM_RBUTTONUP: u32 = 0x0205;
@@ -276,7 +277,6 @@ pub mod imp {
         fn SetCursorPos(x: i32, y: i32) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
-        fn FillRect(hdc: *mut c_void, lprc: *const Rect, hbr: *mut c_void) -> i32;
         fn CreateIconIndirect(piconinfo: *const IconInfo) -> *mut c_void;
         fn DestroyIcon(hicon: *mut c_void) -> i32;
         fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
@@ -361,7 +361,6 @@ pub mod imp {
 
     #[link(name = "gdi32")]
     unsafe extern "system" {
-        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
         fn CreateDIBSection(
             hdc: *mut c_void,
             pbmi: *const BitmapInfoHeader,
@@ -370,13 +369,8 @@ pub mod imp {
             h_section: *mut c_void,
             offset: u32,
         ) -> *mut c_void;
-        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
-        fn CreateSolidBrush(color: u32) -> *mut c_void;
-        fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
         fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: *const c_void) -> *mut c_void;
-        fn Ellipse(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32) -> i32;
         fn DeleteObject(ho: *mut c_void) -> i32;
-        fn DeleteDC(hdc: *mut c_void) -> i32;
     }
 
     #[repr(C)]
@@ -414,8 +408,9 @@ pub mod imp {
         unsafe { waveInGetNumDevs() }
     }
 
-    pub fn log_mic_devices() {
+    pub fn list_mic_devices() -> Vec<String> {
         let n = mic_device_count();
+        let mut out = Vec::with_capacity(n as usize);
         for i in 0..n {
             let mut caps: WaveInCapsW = unsafe { zeroed() };
             let rc = unsafe { waveInGetDevCapsW(i as usize, &mut caps, size_of::<WaveInCapsW>() as u32) };
@@ -423,8 +418,15 @@ pub mod imp {
                 let end = caps.sz_pname.iter().position(|&c| c == 0).unwrap_or(caps.sz_pname.len());
                 String::from_utf16_lossy(&caps.sz_pname[..end])
             } else {
-                format!("(err={})", rc)
+                format!("Microphone {}", i + 1)
             };
+            out.push(name);
+        }
+        out
+    }
+
+    pub fn log_mic_devices() {
+        for (i, name) in list_mic_devices().iter().enumerate() {
             crate::storage::log_line(&format!("[mic] جهاز #{}: {}", i, name));
         }
     }
@@ -922,9 +924,24 @@ pub mod imp {
     }
 
     impl MicCapture {
-        pub fn start(tx: Sender<Vec<f32>>) -> Result<Self, String> {
-            let num_devs = mic_device_count();
-            crate::storage::log_line(&format!("[mic] بدء الفتح · عدد أجهزة الإدخال={}", num_devs));
+        pub fn start(tx: Sender<Vec<f32>>, preferred_mic: &str) -> Result<Self, String> {
+            let devs = list_mic_devices();
+            let num_devs = devs.len() as u32;
+            let chosen_id = if preferred_mic.trim().is_empty() {
+                u32::MAX // WAVE_MAPPER
+            } else {
+                let key = preferred_mic.trim().to_lowercase();
+                devs.iter()
+                    .position(|d| d.to_lowercase() == key || d.to_lowercase().contains(&key))
+                    .map(|i| i as u32)
+                    .unwrap_or(u32::MAX)
+            };
+            crate::storage::log_line(&format!(
+                "[mic] بدء الفتح · الأجهزة={} · المختار='{}' (id={})",
+                num_devs,
+                if preferred_mic.is_empty() { "الافتراضي" } else { preferred_mic },
+                chosen_id
+            ));
             if num_devs == 0 {
                 return Err("لم يُعثر على أي ميكروفون متصل (تأكد من توصيل المايك وإذن ويندوز).".into());
             }
@@ -934,7 +951,7 @@ pub mod imp {
             let handle = std::thread::Builder::new()
                 .name("mumli-mic".into())
                 .spawn(move || unsafe {
-                    run_wave_in(tx, stop_bg, ready_tx);
+                    run_wave_in(tx, stop_bg, ready_tx, chosen_id);
                 })
                 .map_err(|e| format!("فشل تشغيل خيط الميكروفون: {}", e))?;
             match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
@@ -965,6 +982,7 @@ pub mod imp {
         tx: Sender<Vec<f32>>,
         stop: Arc<AtomicBool>,
         ready_tx: Sender<Result<(), String>>,
+        device_id: u32,
     ) {
         let candidates: [(u32, u16); 5] = [
             (16_000, 1),
@@ -990,8 +1008,7 @@ pub mod imp {
                 cb_size: 0,
             };
             let mut try_hwi: *mut c_void = std::ptr::null_mut();
-            // WAVE_MAPPER = u32::MAX, CALLBACK_NULL = 0
-            let rc = unsafe { waveInOpen(&mut try_hwi, u32::MAX, &fmt, 0, 0, 0) };
+            let rc = unsafe { waveInOpen(&mut try_hwi, device_id, &fmt, 0, 0, 0) };
             if rc == 0 && !try_hwi.is_null() {
                 hwi = try_hwi;
                 chosen_rate = rate;
@@ -1156,7 +1173,21 @@ pub mod imp {
     static TRAY_MODE: OnceLock<Mutex<&'static str>> = OnceLock::new();
     static TRAY_HOTKEY_REQ: OnceLock<Mutex<String>> = OnceLock::new();
 
-    unsafe fn make_icon(recording: bool) -> *mut c_void {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TrayVisual {
+        Idle,
+        Recording,
+        Sleeping,
+    }
+
+    fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+        let qx = (px - cx).abs() - hw + r;
+        let qy = (py - cy).abs() - hh + r;
+        let out = ((qx.max(0.0)).powi(2) + (qy.max(0.0)).powi(2)).sqrt();
+        out + qx.max(qy).min(0.0) - r
+    }
+
+    unsafe fn make_icon(state: TrayVisual) -> *mut c_void {
         let w = 32i32;
         let h = 32i32;
         let hdc = unsafe { GetDC(std::ptr::null_mut()) };
@@ -1174,44 +1205,64 @@ pub mod imp {
             bi_clr_important: 0,
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let hbm = unsafe {
-            CreateDIBSection(hdc, &bmi, 0, &mut bits, std::ptr::null_mut(), 0)
-        };
-        let mem = unsafe { CreateCompatibleDC(hdc) };
-        unsafe { SelectObject(mem, hbm) };
-        let bg = unsafe { CreateSolidBrush(0x00181B21) };
-        let rc = Rect { left: 0, top: 0, right: w, bottom: h };
-        unsafe {
-            FillRect(mem, &rc, bg);
-            DeleteObject(bg);
-        }
-        let color = if recording { 0x002E74F5 } else { 0x00555B66 };
-        let edge = if recording { 0x00E8EAED } else { 0x008A919C };
-        let pen = unsafe { CreatePen(0, 2, edge) };
-        let br = unsafe { CreateSolidBrush(color) };
-        let old_p = unsafe { SelectObject(mem, pen) };
-        let old_b = unsafe { SelectObject(mem, br) };
-        unsafe {
-            Ellipse(mem, 5, 5, w - 5, h - 5);
-            SelectObject(mem, old_p);
-            SelectObject(mem, old_b);
-            DeleteObject(pen);
-            DeleteObject(br);
-            DeleteDC(mem);
-            ReleaseDC(std::ptr::null_mut(), hdc);
-        }
+        let hbm = unsafe { CreateDIBSection(hdc, &bmi, 0, &mut bits, std::ptr::null_mut(), 0) };
+        unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
         if hbm.is_null() || bits.is_null() {
             return std::ptr::null_mut();
         }
+        let (c0, c1) = match state {
+            TrayVisual::Idle => ((29.0f32, 78.0f32, 216.0f32), (56.0f32, 189.0f32, 248.0f32)),
+            TrayVisual::Recording => ((220.0, 38.0, 38.0), (249.0, 115.0, 22.0)),
+            TrayVisual::Sleeping => ((180.0, 83.0, 9.0), (245.0, 158.0, 11.0)),
+        };
         let buf = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
-        let cx = (w - 1) as f32 / 2.0;
-        let r2 = ((w - 10) as f32 / 2.0).powi(2);
         for y in 0..h {
             for x in 0..w {
-                let dx = x as f32 - cx;
-                let dy = y as f32 - cx;
-                let idx = ((y * w + x) * 4 + 3) as usize;
-                buf[idx] = if dx * dx + dy * dy <= r2 { 255 } else { 0 };
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let d_bg = sd_round_rect(px, py, 16.0, 16.0, 14.5, 14.5, 7.2);
+                let cov_bg = (0.5 - d_bg).clamp(0.0, 1.0);
+                let t = ((px + py) / 64.0).clamp(0.0, 1.0);
+                let mut r = c0.0 + (c1.0 - c0.0) * t;
+                let mut g = c0.1 + (c1.1 - c0.1) * t;
+                let mut b = c0.2 + (c1.2 - c0.2) * t;
+
+                // رسم الرمز الأبيض المضاد للتعرّج حسب الحالة
+                let cov_fg = match state {
+                    TrayVisual::Idle => {
+                        let d_cap = sd_round_rect(px, py, 16.0, 13.5, 3.6, 5.8, 3.5);
+                        let d_l = sd_round_rect(px, py, 9.0, 14.0, 1.3, 4.2, 1.3);
+                        let d_r = sd_round_rect(px, py, 23.0, 14.0, 1.3, 4.2, 1.3);
+                        let d_stem = sd_round_rect(px, py, 16.0, 22.0, 1.4, 3.0, 1.0);
+                        let d_base = sd_round_rect(px, py, 16.0, 24.5, 5.0, 1.4, 1.4);
+                        let d_all = d_cap.min(d_l).min(d_r).min(d_stem).min(d_base);
+                        (0.5 - d_all).clamp(0.0, 1.0)
+                    }
+                    TrayVisual::Recording => {
+                        let d_dot = ((px - 16.0).powi(2) + (py - 16.0).powi(2)).sqrt() - 5.2;
+                        let d_l = sd_round_rect(px, py, 7.6, 16.0, 1.4, 5.0, 1.4);
+                        let d_r = sd_round_rect(px, py, 24.4, 16.0, 1.4, 5.0, 1.4);
+                        let d_all = d_dot.min(d_l).min(d_r);
+                        (0.5 - d_all).clamp(0.0, 1.0)
+                    }
+                    TrayVisual::Sleeping => {
+                        let d_p1 = sd_round_rect(px, py, 12.2, 16.0, 2.2, 6.2, 1.6);
+                        let d_p2 = sd_round_rect(px, py, 19.8, 16.0, 2.2, 6.2, 1.6);
+                        (0.5 - d_p1.min(d_p2)).clamp(0.0, 1.0)
+                    }
+                };
+                if cov_fg > 0.0 {
+                    r = r + (255.0 - r) * cov_fg;
+                    g = g + (255.0 - g) * cov_fg;
+                    b = b + (255.0 - b) * cov_fg;
+                }
+                let a = (cov_bg * 255.0).round() as u8;
+                let idx = ((y * w + x) * 4) as usize;
+                // BGRA premultiplied
+                buf[idx] = (b * cov_bg).round() as u8;
+                buf[idx + 1] = (g * cov_bg).round() as u8;
+                buf[idx + 2] = (r * cov_bg).round() as u8;
+                buf[idx + 3] = a;
             }
         }
         let zeros = vec![0u8; (4 * h) as usize];
@@ -1361,7 +1412,11 @@ pub mod imp {
 
     impl TrayHandle {
         pub fn set_recording(&self, on: bool) {
-            TRAY_REC.store(on, Ordering::Relaxed);
+            self.set_visual(if on { TrayVisual::Recording } else { TrayVisual::Idle });
+        }
+
+        pub fn set_visual(&self, state: TrayVisual) {
+            TRAY_REC.store(state == TrayVisual::Recording, Ordering::Relaxed);
             if self.hwnd == 0 {
                 return;
             }
@@ -1371,11 +1426,11 @@ pub mod imp {
                 nid.hwnd = self.hwnd as *mut c_void;
                 nid.u_id = 1;
                 nid.u_flags = NIF_ICON | NIF_TIP;
-                nid.h_icon = make_icon(on);
-                let tip = if on {
-                    "مُملي (Rust) — ● يستمع"
-                } else {
-                    "مُملي (Rust) — نقر يسار للبدء/الإيقاف · يمين للقائمة"
+                nid.h_icon = make_icon(state);
+                let tip = match state {
+                    TrayVisual::Recording => "مُملي — ● يستمع الآن",
+                    TrayVisual::Sleeping => "مُملي — ⏸ وضع النوم (قل «اصحى»)",
+                    TrayVisual::Idle => "مُملي — نقر يسار للبدء/الإيقاف · يمين للقائمة",
                 };
                 fill_wide(&mut nid.sz_tip, tip);
                 Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -1482,7 +1537,7 @@ pub mod imp {
                 eprintln!("[tray] CreateWindowExW فشل");
                 return;
             }
-            let hicon = make_icon(false);
+            let hicon = make_icon(TrayVisual::Idle);
             let mut nid: NotifyIconDataW = zeroed();
             nid.cb_size = size_of::<NotifyIconDataW>() as u32;
             nid.hwnd = hwnd;
@@ -1513,10 +1568,12 @@ pub mod imp {
 #[cfg(windows)]
 pub use imp::*;
 
+#[allow(dead_code)]
 #[cfg(not(windows))]
 pub fn supported() -> bool {
     false
 }
+#[allow(dead_code)]
 #[cfg(windows)]
 pub fn supported() -> bool {
     true
@@ -1611,4 +1668,8 @@ pub fn process_ram_mb() -> u32 {
 #[cfg(not(windows))]
 pub fn mic_device_count() -> u32 {
     0
+}
+#[cfg(not(windows))]
+pub fn list_mic_devices() -> Vec<String> {
+    Vec::new()
 }

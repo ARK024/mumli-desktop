@@ -37,11 +37,16 @@ pub enum UiAction {
     SetDialect(&'static str),
     SetSpeed(&'static str),
     SetHotkey(&'static str),
+    CycleMic,
     ToggleBeep,
     PickFile,
     CancelFile,
     CopyFile,
+    CopyHistory(usize),
     SaveFileTxt,
+    SaveFileSrt,
+    ScrollLive(i32),
+    ScrollFile(i32),
     ReformatFile,
     OpenSettingsFile,
     OpenNotesFile,
@@ -233,14 +238,14 @@ pub struct UiState {
     pub dark: bool,
     pub settings: Settings,
     pub recording: bool,
+    pub sleeping: bool,
     pub elapsed_secs: u64,
     pub level: f32,
     pub target_title: String,
     pub app_profile: String,
     pub committed_text: String,
     pub partial_text: String,
-    pub status_line: String,
-    pub status_warn: String,
+    pub live_scroll: i32,
     pub engine_ready: bool,
     pub engine_error: String,
     pub ram_mb: u32,
@@ -248,7 +253,11 @@ pub struct UiState {
     pub file_name: String,
     pub file_progress: f32,
     pub file_text: String,
+    pub file_srt: String,
+    pub file_scroll: i32,
     pub file_error: String,
+    pub mics: Vec<String>,
+    pub overlay_flash: String,
     pub history: Vec<(String, String)>,
     pub hover: Option<(f64, f64)>,
     pub toast: Option<String>,
@@ -262,14 +271,14 @@ impl UiState {
             dark: true,
             settings,
             recording: false,
+            sleeping: false,
             elapsed_secs: 0,
             level: 0.0,
             target_title: String::new(),
             app_profile: "عام".into(),
             committed_text: String::new(),
             partial_text: String::new(),
-            status_line: "جاهز للكتابة في أي تطبيق مفتوح".into(),
-            status_warn: String::new(),
+            live_scroll: 0,
             engine_ready: true,
             engine_error: String::new(),
             ram_mb: 14,
@@ -277,7 +286,11 @@ impl UiState {
             file_name: String::new(),
             file_progress: 0.0,
             file_text: String::new(),
+            file_srt: String::new(),
+            file_scroll: 0,
             file_error: String::new(),
+            mics: Vec::new(),
+            overlay_flash: String::new(),
             history: Vec::new(),
             hover: None,
             toast: None,
@@ -311,6 +324,76 @@ impl UiState {
 
     fn push_hit(&mut self, x: f64, y: f64, w: f64, h: f64, action: UiAction) {
         self.hits.push(HitBox { x, y, w, h, action });
+    }
+
+    /// رسم كبسولة الـ Overlay العائمة غير السارقة للتركيز (Talon-style Mini HUD)
+    pub fn render_overlay(&self, c: &mut dyn Canvas, width: f64, height: f64) {
+        let t = Theme::DARK;
+        let accent = if self.sleeping {
+            t.warn
+        } else if self.recording {
+            t.danger
+        } else {
+            t.accent
+        };
+        c.fill_round_rect(1.0, 1.0, width - 2.0, height - 2.0, 21.0, Color::rgba(13, 17, 25, 0.96));
+        c.stroke_round_rect(2.0, 2.0, width - 4.0, height - 4.0, 20.0, accent, 1.5);
+
+        // نقطة الحالة ومستوى الصوت على اليمين (RTL)
+        let dot_x = width - 22.0;
+        let cy = height / 2.0;
+        if self.recording && !self.sleeping {
+            c.fill_circle(dot_x, cy, 8.0 + (self.level as f64) * 3.0, t.danger_soft);
+        }
+        c.fill_circle(dot_x, cy, 5.0, accent);
+
+        // شريط وضع صغير على اليسار
+        let mode_lbl = if self.sleeping {
+            "نائم"
+        } else {
+            match self.settings.mode.as_str() {
+                "command" => "أوامر",
+                "code" => "كود",
+                _ => "إملاء",
+            }
+        };
+        c.fill_round_rect(10.0, 10.0, 58.0, height - 20.0, 10.0, t.surface_2);
+        c.draw_text(
+            mode_lbl,
+            10.0,
+            10.0,
+            58.0,
+            height - 20.0,
+            10.5,
+            true,
+            accent,
+            TextAlign::Center,
+            true,
+        );
+
+        let body = if !self.overlay_flash.is_empty() {
+            self.overlay_flash.clone()
+        } else if self.sleeping {
+            "قل «اصحى» للمتابعة".into()
+        } else if !self.partial_text.is_empty() {
+            self.partial_text.chars().rev().take(36).collect::<String>().chars().rev().collect()
+        } else {
+            let m = self.elapsed_secs / 60;
+            let s = self.elapsed_secs % 60;
+            format!("مُملي يستمع  •  {:02}:{:02}", m, s)
+        };
+        c.draw_text(
+            &body,
+            74.0,
+            0.0,
+            width - 110.0,
+            height,
+            11.8,
+            !self.overlay_flash.is_empty(),
+            if !self.overlay_flash.is_empty() { t.ok } else { t.text },
+            TextAlign::Right,
+            true,
+        );
     }
 
     pub fn render(&mut self, c: &mut dyn Canvas, width: f64, height: f64) {
@@ -392,10 +475,14 @@ impl UiState {
     }
 
     fn draw_sidebar(&mut self, c: &mut dyn Canvas, x: f64, h: f64, t: Theme) {
-        // الشعار والهوية
+        // الشعار والهوية (مطابق لأيقونة assets/mumli.svg)
         let logo_cx = x + SIDEBAR_W - 44.0;
         let logo_cy = 48.0;
-        c.fill_gradient_round_rect(logo_cx - 22.0, logo_cy - 22.0, 44.0, 44.0, 14.0, t.accent, t.accent_2);
+        c.fill_gradient_round_rect(logo_cx - 22.0, logo_cy - 22.0, 44.0, 44.0, 13.0, t.accent, t.accent_2);
+        c.stroke_round_rect(logo_cx - 21.0, logo_cy - 21.0, 42.0, 42.0, 12.0, Color::rgba(255, 255, 255, 0.28), 1.0);
+        // موجات صوتية جانبية دقيقة + مايك أبيض
+        c.draw_line(logo_cx - 13.5, logo_cy - 5.0, logo_cx - 13.5, logo_cy + 5.0, Color::rgba(255, 255, 255, 0.8), 2.0);
+        c.draw_line(logo_cx + 13.5, logo_cy - 5.0, logo_cx + 13.5, logo_cy + 5.0, Color::rgba(255, 255, 255, 0.8), 2.0);
         draw_icon(c, Icon::Mic, logo_cx, logo_cy, 19.0, t.accent_text);
 
         c.draw_text(
@@ -743,8 +830,13 @@ impl UiState {
             "سيظهر النص هنا لحظة بلحظة أثناء حديثك.\n• قل «وضع الأوامر» أو «وضع الكود» للتبديل بالصوت.\n• قل «حرف باء» للتهجئة أو «امسح آخر كلمة» للتعديل.\n• قل «إيقاف» للإنهاء أو «نام» للإيقاف المؤقت.".into()
         };
         let is_placeholder = self.committed_text.is_empty() && self.partial_text.is_empty();
+        let display_text = if is_placeholder {
+            text_body.clone()
+        } else {
+            slice_scrolled_text(&text_body, self.live_scroll, 380)
+        };
         c.draw_text_wrapped(
-            &text_body,
+            &display_text,
             pad + 22.0,
             oy + 18.0,
             cw - 44.0,
@@ -814,10 +906,26 @@ impl UiState {
             );
         } else {
             let mut ry = hy + 38.0;
-            for (tm, txt) in self.history.iter().take(2) {
-                c.fill_round_rect(pad + 16.0, ry, cw - 32.0, 26.0, 7.0, t.surface_2);
-                c.draw_text(tm, pad + 24.0, ry, 54.0, 26.0, 10.5, false, t.muted, TextAlign::Left, false);
-                c.draw_text(txt, pad + 82.0, ry, cw - 110.0, 26.0, 11.5, false, t.text, TextAlign::Right, true);
+            let visible: Vec<(usize, String, String)> = self
+                .history
+                .iter()
+                .take(2)
+                .enumerate()
+                .map(|(i, (tm, tx))| (i, tm.clone(), tx.clone()))
+                .collect();
+            for (idx, tm, txt) in visible {
+                let row_hov = self.is_hover(pad + 16.0, ry, cw - 32.0, 26.0);
+                c.fill_round_rect(
+                    pad + 16.0,
+                    ry,
+                    cw - 32.0,
+                    26.0,
+                    7.0,
+                    if row_hov { t.surface_hover } else { t.surface_2 },
+                );
+                c.draw_text(&tm, pad + 24.0, ry, 54.0, 26.0, 10.5, false, t.muted, TextAlign::Left, false);
+                c.draw_text(&txt, pad + 82.0, ry, cw - 110.0, 26.0, 11.5, false, t.text, TextAlign::Right, true);
+                self.push_hit(pad + 16.0, ry, cw - 32.0, 26.0, UiAction::CopyHistory(idx));
                 ry += 30.0;
             }
         }
@@ -828,7 +936,7 @@ impl UiState {
             c,
             w,
             "تفريغ ملف صوتي أو فيديو",
-            "اختر ملفًا (WAV مباشر بـ Rust، أو MP3 / M4A / MP4 / OGG / FLAC عبر ffmpeg)",
+            "اختر أو اسحب ملفًا وأفلته هنا — WAV / MP3 / M4A / MP4 مدمج على ويندوز بدون ffmpeg",
             t,
         );
         let pad = 28.0;
@@ -851,28 +959,33 @@ impl UiState {
                 TextAlign::Right,
                 true,
             );
+            let shown_file = slice_scrolled_text(&self.file_text, self.file_scroll, 820);
             c.draw_text_wrapped(
-                &self.file_text,
+                &shown_file,
                 pad + 22.0,
                 oy + 48.0,
                 cw - 44.0,
                 oh - 110.0,
-                16.5,
+                16.0,
                 false,
                 t.text,
                 true,
-                1.7,
+                1.65,
             );
             let ab_y = oy + oh - 50.0;
             let mut bx = pad + cw - 18.0;
-            bx -= 118.0;
-            self.draw_primary_btn(c, bx, ab_y, 118.0, 36.0, Icon::Copy, "نسخ النص", t, UiAction::CopyFile);
-            bx -= 126.0;
-            self.draw_ghost_btn(c, bx, ab_y, 118.0, 36.0, Icon::Sparkle, "إعادة تنسيق", t, UiAction::ReformatFile);
-            bx -= 126.0;
-            self.draw_ghost_btn(c, bx, ab_y, 118.0, 36.0, Icon::Save, "حفظ .txt", t, UiAction::SaveFileTxt);
-            bx -= 126.0;
-            self.draw_ghost_btn(c, bx, ab_y, 118.0, 36.0, Icon::File, "ملف آخر", t, UiAction::PickFile);
+            bx -= 114.0;
+            self.draw_primary_btn(c, bx, ab_y, 114.0, 36.0, Icon::Copy, "نسخ النص", t, UiAction::CopyFile);
+            bx -= 122.0;
+            self.draw_ghost_btn(c, bx, ab_y, 114.0, 36.0, Icon::Sparkle, "إعادة تنسيق", t, UiAction::ReformatFile);
+            bx -= 110.0;
+            self.draw_ghost_btn(c, bx, ab_y, 102.0, 36.0, Icon::Save, "حفظ .txt", t, UiAction::SaveFileTxt);
+            if !self.file_srt.is_empty() {
+                bx -= 110.0;
+                self.draw_ghost_btn(c, bx, ab_y, 102.0, 36.0, Icon::Save, "حفظ .srt", t, UiAction::SaveFileSrt);
+            }
+            bx -= 110.0;
+            self.draw_ghost_btn(c, bx, ab_y, 102.0, 36.0, Icon::File, "ملف آخر", t, UiAction::PickFile);
             return;
         }
 
@@ -1080,19 +1193,36 @@ impl UiState {
         ry += 50.0;
         c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
 
-        // نغمة البدء والإيقاف
+        // نغمة البدء والإيقاف + اختيار الميكروفون
         ry += 6.0;
-        self.draw_set_row_label(c, pad, ry, cw, "نغمة التنبيه عند البدء والإيقاف", t);
+        self.draw_set_row_label(c, pad, ry, cw, "نغمة التنبيه والميكروفون", t);
         self.draw_pill(
             c,
             pad + 20.0,
             ry + 5.0,
-            116.0,
+            106.0,
             32.0,
-            if self.settings.beep { "✓ مفعّلة" } else { "معطّلة" },
+            if self.settings.beep { "✓ النغمة مفعّلة" } else { "النغمة معطّلة" },
             self.settings.beep,
             t,
             UiAction::ToggleBeep,
+        );
+        let mic_lbl = if self.settings.mic.trim().is_empty() {
+            "المايك: الافتراضي".to_string()
+        } else {
+            let short: String = self.settings.mic.chars().take(22).collect();
+            format!("مايك: {}", short)
+        };
+        self.draw_pill(
+            c,
+            pad + 134.0,
+            ry + 5.0,
+            230.0,
+            32.0,
+            &mic_lbl,
+            !self.settings.mic.trim().is_empty(),
+            t,
+            UiAction::CycleMic,
         );
 
         // بطاقة 2: الاختصار العام
@@ -1272,6 +1402,23 @@ impl UiState {
         let rtl = label.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch));
         c.draw_text(label, x + 8.0, y, w - 36.0, h, 11.8, false, t.text, TextAlign::Center, rtl);
         self.push_hit(x, y, w, h, action);
+    }
+}
+
+/// قصّ ذكي للنص الطويل عند التمرير بعجلة الماوس (0 = من البداية).
+pub fn slice_scrolled_text(text: &str, scroll_lines: i32, window_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= window_chars {
+        return text.to_string();
+    }
+    let skip = (scroll_lines.max(0) as usize) * 60;
+    let max_skip = total.saturating_sub(window_chars / 2);
+    let actual_skip = skip.min(max_skip);
+    let sliced: String = text.chars().skip(actual_skip).take(window_chars).collect();
+    if actual_skip > 0 {
+        format!("…{}", sliced)
+    } else {
+        sliced
     }
 }
 

@@ -74,7 +74,9 @@ struct LibApi {
     set_para_file: FnSetParaFile,
     set_threads: FnSetThreads,
     free: FnFree,
+    #[allow(dead_code)]
     lang_count: FnLangCount,
+    #[allow(dead_code)]
     lang: FnLang,
     session_new: FnSessionNew,
     session_push: FnSessionPush,
@@ -346,8 +348,86 @@ pub fn merge_hotwords(groups: &[Option<&str>], limit: usize) -> Option<String> {
 
 pub struct AsrEvent {
     pub kind: String,
+    #[allow(dead_code)]
     pub words: Vec<String>,
     pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimedSegment {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub text: String,
+}
+
+pub fn format_srt_time(secs: f64) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let s = (total_ms / 1000) % 60;
+    let m = (total_ms / 60_000) % 60;
+    let h = total_ms / 3_600_000;
+    format!("{:02}:{:02}:{:02},{:03}", h, m, s, ms)
+}
+
+pub fn format_srt(segments: &[TimedSegment]) -> String {
+    let mut out = String::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        let clean = seg.text.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let end = seg.end_s.max(seg.start_s + 0.3);
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_time(seg.start_s),
+            format_srt_time(end),
+            clean
+        ));
+    }
+    out
+}
+
+fn group_timed_words(words: &[(f64, f64, String)]) -> Vec<TimedSegment> {
+    let mut segs: Vec<TimedSegment> = Vec::new();
+    let mut cur_words: Vec<String> = Vec::new();
+    let mut cur_start = 0.0f64;
+    let mut cur_end = 0.0f64;
+    for (st, en, txt) in words {
+        if txt.is_empty() {
+            continue;
+        }
+        if cur_words.is_empty() {
+            cur_start = *st;
+            cur_end = *en;
+            cur_words.push(txt.clone());
+            continue;
+        }
+        let gap = (*st - cur_end).max(0.0);
+        let dur = *en - cur_start;
+        let ends_sent = cur_words
+            .last()
+            .is_some_and(|w| w.ends_with(['.', '؟', '!', '?']));
+        if gap >= 0.85 || dur >= 6.5 || cur_words.len() >= 14 || (ends_sent && dur >= 2.0) {
+            segs.push(TimedSegment {
+                start_s: cur_start,
+                end_s: cur_end.max(cur_start + 0.3),
+                text: join_words(&cur_words),
+            });
+            cur_words.clear();
+            cur_start = *st;
+        }
+        cur_end = *en;
+        cur_words.push(txt.clone());
+    }
+    if !cur_words.is_empty() {
+        segs.push(TimedSegment {
+            start_s: cur_start,
+            end_s: cur_end.max(cur_start + 0.3),
+            text: join_words(&cur_words),
+        });
+    }
+    segs
 }
 
 pub struct Engine {
@@ -415,6 +495,7 @@ impl Engine {
         })
     }
 
+    #[allow(dead_code)]
     pub fn languages(&self) -> Vec<String> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let n = unsafe { (self.api.lang_count)(self.handle) };
@@ -434,8 +515,20 @@ impl Engine {
         langs: Option<&str>,
         beam: u32,
         hotwords: Option<&str>,
-        mut on_progress: impl FnMut(f32),
+        on_progress: impl FnMut(f32),
     ) -> Result<String, String> {
+        let (text, _segs) = self.transcribe_timed(pcm, langs, beam, hotwords, on_progress)?;
+        Ok(text)
+    }
+
+    pub fn transcribe_timed(
+        &self,
+        pcm: &[f32],
+        langs: Option<&str>,
+        beam: u32,
+        hotwords: Option<&str>,
+        mut on_progress: impl FnMut(f32),
+    ) -> Result<(String, Vec<TimedSegment>), String> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let c_langs = langs.and_then(|s| CString::new(s).ok());
         let f = unsafe {
@@ -456,22 +549,24 @@ impl Engine {
             }
         }
         let step = (SAMPLE_RATE as usize) * 5;
-        let mut words = Vec::<String>::new();
+        let mut timed_words = Vec::<(f64, f64, String)>::new();
         let total = pcm.len().max(1);
         for i in (0..pcm.len()).step_by(step) {
             let end = (i + step).min(pcm.len());
             unsafe { (self.api.file_push)(f, pcm[i..end].as_ptr(), end - i) };
-            self.drain_file(f, &mut words);
+            self.drain_file_timed(f, &mut timed_words);
             on_progress((end as f32 / total as f32).min(1.0));
         }
         unsafe { (self.api.file_finish)(f) };
-        self.drain_file(f, &mut words);
+        self.drain_file_timed(f, &mut timed_words);
         unsafe { (self.api.file_free)(f) };
         on_progress(1.0);
-        Ok(join_words(&words))
+        let plain: Vec<String> = timed_words.iter().map(|(_, _, w)| w.clone()).collect();
+        let segs = group_timed_words(&timed_words);
+        Ok((join_words(&plain), segs))
     }
 
-    fn drain_file(&self, f: *mut TinyAsrFile, out: &mut Vec<String>) {
+    fn drain_file_timed(&self, f: *mut TinyAsrFile, out: &mut Vec<(f64, f64, String)>) {
         loop {
             let p = unsafe { (self.api.file_next)(f) };
             if p.is_null() {
@@ -481,7 +576,9 @@ impl Engine {
             if let Ok(Json::Arr(items)) = Json::parse(&raw) {
                 for item in items {
                     if let Some(t) = item.get("text").and_then(Json::as_str) {
-                        out.push(t.to_string());
+                        let st = item.get("start").and_then(Json::as_f64).unwrap_or(0.0);
+                        let en = item.get("end").and_then(Json::as_f64).unwrap_or(st);
+                        out.push((st, en, t.to_string()));
                     }
                 }
             }

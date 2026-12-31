@@ -392,17 +392,19 @@ fn run_windows_tray(args: Args) -> i32 {
     let (ev_tx, ev_rx) = mpsc::channel::<win32::TrayEvent>();
     let (ready_tx, ready_rx) = mpsc::channel::<win32::TrayHandle>();
     let (ui_tx, ui_rx) = mpsc::channel::<ui::UiAction>();
+    let (drop_tx, drop_rx) = mpsc::channel::<PathBuf>();
     let (eng_tx, eng_rx) = mpsc::channel::<(String, Result<Engine, String>)>();
 
     // 1) فتح النافذة الرسومية فورًا (< 0.05s · ~12MB RAM بلا WebView2!)
     let mut initial_ui = ui::UiState::new(settings.clone());
     initial_ui.engine_ready = false;
     initial_ui.ram_mb = win32::process_ram_mb();
+    initial_ui.mics = win32::list_mic_devices();
     initial_ui.history = storage::load_history(&ddir);
     std::thread::Builder::new()
         .name("mumli-gui".into())
         .spawn(move || {
-            ui::win_gdiplus::run_window_loop(initial_ui, ui_tx);
+            ui::win_gdiplus::run_window_loop(initial_ui, ui_tx, drop_tx);
         })
         .expect("gui thread");
 
@@ -494,7 +496,9 @@ fn run_windows_tray(args: Args) -> i32 {
     let mut file_job_seq: u64 = 0;
     let active_file_job = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut pending_actions: Vec<ui::UiAction> = Vec::new();
+    let mut dropped_files: Vec<PathBuf> = Vec::new();
     let mut last_ui_sync = Instant::now();
+    let mut overlay_flash_until: Option<Instant> = None;
     let mut running = true;
 
     let refresh_ui_settings = |s: &Settings, toast: Option<&str>| {
@@ -563,6 +567,9 @@ fn run_windows_tray(args: Args) -> i32 {
         while let Ok(a) = ui_rx.try_recv() {
             actions.push(a);
         }
+        while let Ok(p) = drop_rx.try_recv() {
+            dropped_files.push(p);
+        }
         while let Ok(ev) = ev_rx.try_recv() {
             match ev {
                 win32::TrayEvent::Toggle => actions.push(ui::UiAction::ToggleRecording),
@@ -595,6 +602,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         rec_started = None;
                         router.cancel_pending();
                         tray.set_recording(false);
+                        ui::win_gdiplus::set_overlay_visible(false);
                         if settings.beep {
                             win32::play_chime(false);
                         }
@@ -605,9 +613,11 @@ fn run_windows_tray(args: Args) -> i32 {
                         let chars = router.typed_chars;
                         ui::win_gdiplus::update_state(|u| {
                             u.recording = false;
+                            u.sleeping = false;
                             u.level = 0.0;
                             u.elapsed_secs = 0;
                             u.partial_text.clear();
+                            u.overlay_flash.clear();
                             u.history = hist;
                             u.toast = Some(format!("تم الإيقاف · كُتب {} حرف", chars));
                         });
@@ -654,22 +664,26 @@ fn run_windows_tray(args: Args) -> i32 {
                             need_lang, router.mode, tgt_title, target_hwnd
                         ));
                         let (tx, rx) = mpsc::channel::<Vec<f32>>();
-                        match win32::MicCapture::start(tx) {
+                        match win32::MicCapture::start(tx, &settings.mic) {
                             Ok(mic) => {
                                 active_mic = Some(mic);
                                 audio_rx = Some(rx);
                                 rec_started = Some(Instant::now());
                                 tray.set_recording(true);
+                                ui::win_gdiplus::set_overlay_visible(true);
                                 if settings.beep {
                                     win32::play_chime(true);
                                 }
                                 ui::win_gdiplus::update_state(|u| {
                                     u.recording = true;
+                                    u.sleeping = false;
                                     u.engine_error.clear();
                                     u.elapsed_secs = 0;
                                     u.level = 0.0;
+                                    u.live_scroll = 0;
                                     u.committed_text.clear();
                                     u.partial_text.clear();
+                                    u.overlay_flash.clear();
                                     u.target_title = tgt_title;
                                     u.app_profile = prof_name;
                                     u.toast = None;
@@ -698,10 +712,13 @@ fn run_windows_tray(args: Args) -> i32 {
                     tray.set_recording(false);
                     ui::win_gdiplus::update_state(|u| {
                         u.recording = false;
+                        u.sleeping = false;
                         u.level = 0.0;
                         u.partial_text.clear();
+                        u.overlay_flash.clear();
                         u.toast = Some("تم إلغاء الإملاء".into());
                     });
+                    ui::win_gdiplus::set_overlay_visible(false);
                 }
                 ui::UiAction::CopyLive => {
                     let txt = router.typed_text.clone();
@@ -810,161 +827,56 @@ fn run_windows_tray(args: Args) -> i32 {
                     }
                     refresh_ui_settings(&settings, None);
                 }
+                ui::UiAction::CycleMic => {
+                    let mics = win32::list_mic_devices();
+                    let next_mic = if mics.is_empty() {
+                        String::new()
+                    } else if settings.mic.trim().is_empty() {
+                        mics[0].clone()
+                    } else if let Some(idx) = mics.iter().position(|m| m == &settings.mic) {
+                        if idx + 1 < mics.len() {
+                            mics[idx + 1].clone()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    settings.mic = next_mic.clone();
+                    settings.save_patch();
+                    let label = if next_mic.is_empty() {
+                        "الميكروفون: الافتراضي للنظام".to_string()
+                    } else {
+                        format!("الميكروفون: {}", next_mic)
+                    };
+                    ui::win_gdiplus::update_state(move |u| u.mics = mics);
+                    refresh_ui_settings(&settings, Some(&label));
+                }
+                ui::UiAction::CopyHistory(idx) => {
+                    let mut picked = String::new();
+                    ui::win_gdiplus::update_state(|u| {
+                        if let Some((_, txt)) = u.history.get(idx) {
+                            picked = txt.clone();
+                        }
+                    });
+                    if !picked.is_empty() && win32::clipboard_set_text(&picked) {
+                        ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم نسخ الإملاء من السجل".into()));
+                    }
+                }
+                ui::UiAction::ScrollLive(delta) => {
+                    ui::win_gdiplus::update_state(|u| {
+                        u.live_scroll = (u.live_scroll + delta).max(0);
+                    });
+                }
+                ui::UiAction::ScrollFile(delta) => {
+                    ui::win_gdiplus::update_state(|u| {
+                        u.file_scroll = (u.file_scroll + delta).max(0);
+                    });
+                }
                 ui::UiAction::PickFile => {
                     storage::log_line("[file] تم الضغط على اختيار ملف");
                     if let Some(path) = win32::open_audio_file_dialog() {
-                        if let Some(c) = file_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
-                        }
-                        file_job_seq += 1;
-                        let my_job = file_job_seq;
-                        active_file_job.store(my_job, Ordering::SeqCst);
-                        let job_tracker = active_file_job.clone();
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        file_cancel = Some(cancel.clone());
-                        let fname = path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("file")
-                            .to_string();
-                        let fsize = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        storage::log_line(&format!(
-                            "[file] بدء مهمة #{}: path='{}' size={}B lang={} dialect={} speed={}",
-                            my_job,
-                            path.display(),
-                            fsize,
-                            settings.lang,
-                            settings.dialect,
-                            settings.speed
-                        ));
-                        ui::win_gdiplus::update_state(|u| {
-                            u.tab = ui::Tab::File;
-                            u.file_phase = "working".into();
-                            u.file_name = format!("{} (فك الترميز...)", fname);
-                            u.file_progress = 0.05;
-                            u.file_error.clear();
-                            u.toast = None;
-                        });
-                        let models_dir = args.models.clone();
-                        let lib_p = args.lib.clone();
-                        let lang = settings.lang.clone();
-                        let dialect = settings.dialect.clone();
-                        let speed = settings.speed.clone();
-                        let hw = settings.hotwords.clone();
-                        let reused_eng = if active_mic.is_none() {
-                            engines.get(&lang).cloned()
-                        } else {
-                            None
-                        };
-                        std::thread::Builder::new()
-                            .name("mumli-file-asr".into())
-                            .spawn(move || {
-                                let is_stale = || {
-                                    cancel.load(Ordering::Relaxed)
-                                        || job_tracker.load(Ordering::SeqCst) != my_job
-                                };
-                                let fail_file = |err: String| {
-                                    storage::log_line(&format!("[file] فشل #{}: {}", my_job, err));
-                                    if !is_stale() {
-                                        let e_ui = err.clone();
-                                        ui::win_gdiplus::update_state(|u| {
-                                            u.file_phase = "error".into();
-                                            u.file_progress = 0.0;
-                                            u.file_error = e_ui.clone();
-                                            u.toast = Some(e_ui);
-                                        });
-                                    }
-                                };
-                                let t_dec = Instant::now();
-                                let pcm = match audio::load_audio(&path) {
-                                    Ok(p) => {
-                                        storage::log_line(&format!(
-                                            "[file] فك الترميز نجح #{}: {:.1}s صوت ({} عيّنة) في {:.2}s",
-                                            my_job,
-                                            p.len() as f64 / SAMPLE_RATE as f64,
-                                            p.len(),
-                                            t_dec.elapsed().as_secs_f64()
-                                        ));
-                                        p
-                                    }
-                                    Err(e) => {
-                                        fail_file(e);
-                                        return;
-                                    }
-                                };
-                                if is_stale() {
-                                    return;
-                                }
-                                let eng_arc = if let Some(e) = reused_eng {
-                                    storage::log_line(&format!("[file] إعادة استخدام نموذج '{}' المحمّل", lang));
-                                    e
-                                } else {
-                                    let fn_load = fname.clone();
-                                    ui::win_gdiplus::update_state(|u| {
-                                        u.file_name = format!("{} (تحميل النموذج...)", fn_load);
-                                        u.file_progress = 0.1;
-                                    });
-                                    match load_engine(&models_dir, lib_p.as_deref(), &lang) {
-                                        Ok(e) => Arc::new(e),
-                                        Err(e) => {
-                                            fail_file(e);
-                                            return;
-                                        }
-                                    }
-                                };
-                                if is_stale() {
-                                    return;
-                                }
-                                let fn_run = fname.clone();
-                                ui::win_gdiplus::update_state(|u| {
-                                    u.file_name = fn_run;
-                                    u.file_progress = 0.15;
-                                });
-                                let langs = resolve_langs(&lang, Some(&dialect));
-                                let beam = effective_beam(
-                                    &speed,
-                                    if hw.is_empty() { None } else { Some(&hw) },
-                                );
-                                let t_asr = Instant::now();
-                                let res = eng_arc.transcribe(
-                                    &pcm,
-                                    langs.as_deref(),
-                                    beam,
-                                    if hw.is_empty() { None } else { Some(&hw) },
-                                    |p| {
-                                        if !is_stale() {
-                                            let prog = 0.15 + p * 0.85;
-                                            ui::win_gdiplus::update_state(|u| u.file_progress = prog);
-                                        }
-                                    },
-                                );
-                                if is_stale() {
-                                    return;
-                                }
-                                match res {
-                                    Ok(text) => {
-                                        storage::log_line(&format!(
-                                            "[file] اكتمل #{}: {} حرف في {:.2}s",
-                                            my_job,
-                                            text.chars().count(),
-                                            t_asr.elapsed().as_secs_f64()
-                                        ));
-                                        if text.trim().is_empty() {
-                                            fail_file("لم يُلتقط كلام واضح في الملف — تحقّق من اللغة المختارة ومستوى الصوت.".into());
-                                        } else {
-                                            ui::win_gdiplus::update_state(|u| {
-                                                u.file_phase = "done".into();
-                                                u.file_progress = 1.0;
-                                                u.file_error.clear();
-                                                u.file_text = text;
-                                                u.toast = Some("✓ اكتمل تفريغ الملف".into());
-                                            });
-                                        }
-                                    }
-                                    Err(e) => fail_file(e),
-                                }
-                            })
-                            .ok();
+                        dropped_files.push(path);
                     } else {
                         storage::log_line("[file] أُلغي حوار اختيار الملف");
                     }
@@ -1001,7 +913,17 @@ fn run_windows_tray(args: Args) -> i32 {
                         && let Some(dest) = win32::save_text_file_dialog("مُملي-نص.txt")
                         && std::fs::write(&dest, &txt).is_ok()
                     {
-                        ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم حفظ الملف".into()));
+                        ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم حفظ الملف .txt".into()));
+                    }
+                }
+                ui::UiAction::SaveFileSrt => {
+                    let mut srt = String::new();
+                    ui::win_gdiplus::update_state(|u| srt = u.file_srt.clone());
+                    if !srt.is_empty()
+                        && let Some(dest) = win32::save_text_file_dialog("مُملي-ترجمة.srt")
+                        && std::fs::write(&dest, &srt).is_ok()
+                    {
+                        ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم حفظ ملف الترجمة .srt".into()));
                     }
                 }
                 ui::UiAction::OpenSettingsFile => {
@@ -1031,6 +953,167 @@ fn run_windows_tray(args: Args) -> i32 {
                     ui::win_gdiplus::update_state(|u| u.toast = Some(msg.into()));
                 }
             }
+        }
+
+        // بدء تفريغ أي ملف تم اختياره أو سحبه وإفلاته على النافذة (مع توليد .srt تلقائيًا!)
+        if let Some(path) = dropped_files.pop() {
+            dropped_files.clear();
+            if let Some(c) = file_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            file_job_seq += 1;
+            let my_job = file_job_seq;
+            active_file_job.store(my_job, Ordering::SeqCst);
+            let job_tracker = active_file_job.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            file_cancel = Some(cancel.clone());
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let fsize = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            storage::log_line(&format!(
+                "[file] بدء مهمة #{}: path='{}' size={}B lang={} dialect={} speed={}",
+                my_job,
+                path.display(),
+                fsize,
+                settings.lang,
+                settings.dialect,
+                settings.speed
+            ));
+            ui::win_gdiplus::update_state(|u| {
+                u.tab = ui::Tab::File;
+                u.file_phase = "working".into();
+                u.file_name = format!("{} (فك الترميز...)", fname);
+                u.file_progress = 0.05;
+                u.file_scroll = 0;
+                u.file_srt.clear();
+                u.file_error.clear();
+                u.toast = None;
+            });
+            let models_dir = args.models.clone();
+            let lib_p = args.lib.clone();
+            let lang = settings.lang.clone();
+            let dialect = settings.dialect.clone();
+            let speed = settings.speed.clone();
+            let hw = settings.hotwords.clone();
+            let reused_eng = if active_mic.is_none() {
+                engines.get(&lang).cloned()
+            } else {
+                None
+            };
+            std::thread::Builder::new()
+                .name("mumli-file-asr".into())
+                .spawn(move || {
+                    let is_stale = || {
+                        cancel.load(Ordering::Relaxed)
+                            || job_tracker.load(Ordering::SeqCst) != my_job
+                    };
+                    let fail_file = |err: String| {
+                        storage::log_line(&format!("[file] فشل #{}: {}", my_job, err));
+                        if !is_stale() {
+                            let e_ui = err.clone();
+                            ui::win_gdiplus::update_state(|u| {
+                                u.file_phase = "error".into();
+                                u.file_progress = 0.0;
+                                u.file_error = e_ui.clone();
+                                u.toast = Some(e_ui);
+                            });
+                        }
+                    };
+                    let t_dec = Instant::now();
+                    let pcm = match audio::load_audio(&path) {
+                        Ok(p) => {
+                            storage::log_line(&format!(
+                                "[file] فك الترميز نجح #{}: {:.1}s صوت ({} عيّنة) في {:.2}s",
+                                my_job,
+                                p.len() as f64 / SAMPLE_RATE as f64,
+                                p.len(),
+                                t_dec.elapsed().as_secs_f64()
+                            ));
+                            p
+                        }
+                        Err(e) => {
+                            fail_file(e);
+                            return;
+                        }
+                    };
+                    if is_stale() {
+                        return;
+                    }
+                    let eng_arc = if let Some(e) = reused_eng {
+                        e
+                    } else {
+                        let fn_load = fname.clone();
+                        ui::win_gdiplus::update_state(|u| {
+                            u.file_name = format!("{} (تحميل النموذج...)", fn_load);
+                            u.file_progress = 0.1;
+                        });
+                        match load_engine(&models_dir, lib_p.as_deref(), &lang) {
+                            Ok(e) => Arc::new(e),
+                            Err(e) => {
+                                fail_file(e);
+                                return;
+                            }
+                        }
+                    };
+                    if is_stale() {
+                        return;
+                    }
+                    let fn_run = fname.clone();
+                    ui::win_gdiplus::update_state(|u| {
+                        u.file_name = fn_run;
+                        u.file_progress = 0.15;
+                    });
+                    let langs = resolve_langs(&lang, Some(&dialect));
+                    let beam = effective_beam(
+                        &speed,
+                        if hw.is_empty() { None } else { Some(&hw) },
+                    );
+                    let t_asr = Instant::now();
+                    let res = eng_arc.transcribe_timed(
+                        &pcm,
+                        langs.as_deref(),
+                        beam,
+                        if hw.is_empty() { None } else { Some(&hw) },
+                        |p| {
+                            if !is_stale() {
+                                let prog = 0.15 + p * 0.85;
+                                ui::win_gdiplus::update_state(|u| u.file_progress = prog);
+                            }
+                        },
+                    );
+                    if is_stale() {
+                        return;
+                    }
+                    match res {
+                        Ok((text, segs)) => {
+                            let srt = asr::format_srt(&segs);
+                            storage::log_line(&format!(
+                                "[file] اكتمل #{}: {} حرف · {} مقطع SRT في {:.2}s",
+                                my_job,
+                                text.chars().count(),
+                                segs.len(),
+                                t_asr.elapsed().as_secs_f64()
+                            ));
+                            if text.trim().is_empty() {
+                                fail_file("لم يُلتقط كلام واضح في الملف — تحقّق من اللغة المختارة ومستوى الصوت.".into());
+                            } else {
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.file_phase = "done".into();
+                                    u.file_progress = 1.0;
+                                    u.file_error.clear();
+                                    u.file_text = text;
+                                    u.file_srt = srt;
+                                    u.toast = Some("✓ اكتمل تفريغ الملف (TXT + SRT)".into());
+                                });
+                            }
+                        }
+                        Err(e) => fail_file(e),
+                    }
+                })
+                .ok();
         }
 
         // معالجة البث الحيّ من الميكروفون
@@ -1171,7 +1254,29 @@ fn run_windows_tray(args: Args) -> i32 {
                                                 }
                                                 RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
                                                 RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
-                                                RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
+                                                RouterSideEffect::Notify(t, m) => {
+                                                    let sleeping = router.sleeping;
+                                                    tray.set_visual(if sleeping {
+                                                        win32::TrayVisual::Sleeping
+                                                    } else {
+                                                        win32::TrayVisual::Recording
+                                                    });
+                                                    let flash = if !m.is_empty() {
+                                                        format!("{} — {}", t, m)
+                                                    } else {
+                                                        t.clone()
+                                                    };
+                                                    if !flash.is_empty() {
+                                                        overlay_flash_until = Some(Instant::now() + Duration::from_secs(2));
+                                                        ui::win_gdiplus::update_state(|u| {
+                                                            u.sleeping = sleeping;
+                                                            u.overlay_flash = flash;
+                                                        });
+                                                    }
+                                                    if !t.is_empty() {
+                                                        tray.notify(&t, &m);
+                                                    }
+                                                }
                                             }
                                         }
                                         partial_opt = Some(String::new());
@@ -1188,7 +1293,13 @@ fn run_windows_tray(args: Args) -> i32 {
                                         u.partial_text = p;
                                     }
                                     u.ram_mb = ram;
+                                    if overlay_flash_until.is_some_and(|t| Instant::now() >= t) {
+                                        u.overlay_flash.clear();
+                                    }
                                 });
+                                if overlay_flash_until.is_some_and(|t| Instant::now() >= t) {
+                                    overlay_flash_until = None;
+                                }
                             }
                             if let Some(eff) = router.tick() {
                                 match eff {
@@ -1275,6 +1386,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         if active_mic.is_none() {
                             win32::mouse_release(false);
                             win32::mouse_release(true);
+                            ui::win_gdiplus::set_overlay_visible(false);
                             audio_rx = None;
                             rec_started = None;
                             if !router.typed_text.is_empty() {
@@ -1286,10 +1398,12 @@ fn run_windows_tray(args: Args) -> i32 {
                             storage::log_line(&format!("[live] انتهى الإملاء · كُتب {} حرف", chars));
                             ui::win_gdiplus::update_state(|u| {
                                 u.recording = false;
+                                u.sleeping = false;
                                 u.level = 0.0;
                                 u.elapsed_secs = 0;
                                 u.committed_text = committed;
                                 u.partial_text.clear();
+                                u.overlay_flash.clear();
                                 u.history = hist;
                                 u.toast = Some(format!("تم الإيقاف · كُتب {} حرف", chars));
                             });
@@ -1366,6 +1480,14 @@ fn run_screenshots(out_dir: &Path) -> i32 {
             u.file_phase = "error".into();
             u.file_error = "لا يمكن تفريغ ملف .mp3 لأن ffmpeg غير مثبّت. حوّل الملف إلى WAV أو ضع ffmpeg.exe بجانب البرنامج.".into();
         })),
+        ("after_file_done.png", Box::new(|u| {
+            u.tab = ui::Tab::File;
+            u.dark = true;
+            u.file_phase = "done".into();
+            u.file_name = "lecture_04.mp3".into();
+            u.file_text = "مرحبا بكم في برنامج مُملي للكمبيوتر بنسخة Rust الجديدة. تم تفريغ هذا الملف مباشرة عبر Windows Media Foundation بدون الحاجة إلى ffmpeg، ويمكنك الآن حفظ النتيجة كملف نصي TXT أو كملف ترجمة SRT بتوقيتات دقيقة.".into();
+            u.file_srt = "1\n00:00:00,000 --> 00:00:04,200\nمرحبا بكم في برنامج مُملي".into();
+        })),
         ("after_settings.png", Box::new(|u| { u.tab = ui::Tab::Settings; u.dark = true; })),
         ("after_guide.png", Box::new(|u| { u.tab = ui::Tab::Guide; u.dark = true; })),
     ];
@@ -1379,6 +1501,18 @@ fn run_screenshots(out_dir: &Path) -> i32 {
         }
         println!("SAVED {}", p.display());
     }
+    // لقطة كبسولة الـ Overlay العائمة (Mini HUD)
+    st.recording = true;
+    st.sleeping = false;
+    st.level = 0.72;
+    st.elapsed_secs = 14;
+    st.overlay_flash = "✓ تم تنفيذ: نافذة يمين".into();
+    let ov_p = out_dir.join("after_overlay.png");
+    if let Err(e) = ui::cairo_backend::render_overlay_to_png(&st, &ov_p) {
+        eprintln!("❌ after_overlay.png: {}", e);
+        return 1;
+    }
+    println!("SAVED {}", ov_p.display());
     0
 }
 
@@ -1526,6 +1660,25 @@ mod tests {
         assert!(user_commands::match_app_command("تبويب خفي", "Google Chrome", false).is_some());
         assert!(user_commands::match_app_command("new folder", "File Explorer", false).is_some());
         assert!(user_commands::match_app_command("next page", "book.pdf - SumatraPDF", false).is_some());
+    }
+
+    #[test]
+    fn test_srt_and_scroll_helpers() {
+        assert_eq!(asr::format_srt_time(0.0), "00:00:00,000");
+        assert_eq!(asr::format_srt_time(65.345), "00:01:05,345");
+        let segs = vec![asr::TimedSegment {
+            start_s: 1.2,
+            end_s: 4.5,
+            text: "مرحبا بكم في مُملي".into(),
+        }];
+        let srt = asr::format_srt(&segs);
+        assert!(srt.contains("00:00:01,200 --> 00:00:04,500"));
+        assert!(srt.contains("مرحبا بكم في مُملي"));
+
+        let long = "كلمة ".repeat(200);
+        let scrolled = ui::slice_scrolled_text(&long, 3, 200);
+        assert!(scrolled.starts_with('…'));
+        assert!(scrolled.chars().count() <= 205);
     }
 
     #[test]

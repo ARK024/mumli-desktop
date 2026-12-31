@@ -8,6 +8,7 @@ use crate::storage;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SAMPLE_RATE: u32 = 16_000;
+#[allow(dead_code)]
 pub const MAIN_TITLE: &str = "مُملي للكمبيوتر — تفريغ صوتي دون إنترنت";
 
 pub const LANG_MODELS: &[(&str, &str)] = &[("ar", "ar.tzf"), ("en", "en-ru-uk.tzf")];
