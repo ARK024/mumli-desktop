@@ -18,6 +18,8 @@ pub enum RouterSideEffect {
     SetMode(&'static str),
     SetLang(&'static str),
     StopDictation,
+    ShowWindow,
+    HideWindow,
     Notify(String, String),
 }
 
@@ -35,6 +37,7 @@ pub struct Router {
     pub typed_chars: usize,
     pub typed_text: String,
     pub last_written_len: usize,
+    pub last_written_text: String,
     pub cmd_buf: String,
     pub fmt_pending: Option<(&'static str, Instant)>,
     pub notes_dir: PathBuf,
@@ -59,6 +62,7 @@ impl Router {
             typed_chars: 0,
             typed_text: String::new(),
             last_written_len: 0,
+            last_written_text: String::new(),
             cmd_buf: String::new(),
             fmt_pending: None,
             notes_dir,
@@ -78,6 +82,7 @@ impl Router {
         self.typed_chars = 0;
         self.typed_text.clear();
         self.last_written_len = 0;
+        self.last_written_text.clear();
         self.cmd_buf.clear();
         self.fmt_pending = None;
         self.pending = None;
@@ -132,6 +137,7 @@ impl Router {
             self.typed_chars += out.chars().count();
             self.typed_text.push_str(&out);
             self.last_written_len = out.chars().count();
+            self.last_written_text = out;
             storage::log_line(&format!(
                 "[vk] SendInput OK: +{} حرف (الإجمالي={})",
                 self.last_written_len, self.typed_chars
@@ -248,138 +254,298 @@ impl Router {
         None
     }
 
-    fn handle_mouse_and_system(&mut self, text: &str, allow_suffix: bool) -> bool {
+    fn handle_mouse_and_system(&mut self, text: &str, allow_suffix: bool) -> Option<Option<RouterSideEffect>> {
         let norm = normalize(text);
         let hit = |phrases: &[&str]| -> bool {
             phrases.iter().any(|p| norm == *p || (allow_suffix && norm.ends_with(&format!(" {}", p))))
         };
 
-        if hit(&["دبل كليك", "اضغط مرتين", "نقر مزدوج"]) {
-            win32::click(false, true);
-            return true;
+        // --- إظهار/إخفاء نافذة مُملي ---
+        if hit(&["افتح مملي", "اظهر مملي", "وريني مملي", "show mumli", "open mumli"]) {
+            return Some(Some(RouterSideEffect::ShowWindow));
         }
-        if hit(&["كليك يمين", "اضغط يمين", "نقر يمين"]) {
-            win32::click(true, false);
-            return true;
-        }
-        if hit(&["اضغط", "كليك"]) {
-            win32::click(false, false);
-            return true;
-        }
-        if hit(&["انزل", "اسكرول تحت", "نزل الصفحه"]) {
-            win32::scroll(-5);
-            return true;
-        }
-        if hit(&["اطلع", "اسكرول فوق", "طلع الصفحه"]) {
-            win32::scroll(5);
-            return true;
-        }
-        if hit(&["حرك يمين", "يمين شويه"]) {
-            win32::nudge(60, 0);
-            return true;
-        }
-        if hit(&["حرك يسار", "يسار شويه"]) {
-            win32::nudge(-60, 0);
-            return true;
-        }
-        if hit(&["حرك فوق", "فوق شويه"]) {
-            win32::nudge(0, -60);
-            return true;
-        }
-        if hit(&["حرك تحت", "تحت شويه"]) {
-            win32::nudge(0, 60);
-            return true;
+        if hit(&["اخفي مملي", "صغر مملي", "hide mumli"]) {
+            return Some(Some(RouterSideEffect::HideWindow));
         }
 
-        if hit(&["امسح اخر جمله", "احذف اخر جمله", "امسح الجمله"]) && self.last_written_len > 0 {
+        // --- الماوس (نقر / تثبيت / سحب / فك / أوسط / تمرير / تحريك) ---
+        if hit(&["دبل كليك", "اضغط مرتين", "نقر مزدوج", "double click", "dub click"]) {
+            win32::click(false, true);
+            return Some(None);
+        }
+        if hit(&["كليك يمين", "اضغط يمين", "نقر يمين", "right click", "righty"]) {
+            win32::click(true, false);
+            return Some(None);
+        }
+        if hit(&["كليك اوسط", "ضغطه وسط", "middle click"]) {
+            win32::middle_click();
+            return Some(None);
+        }
+        if hit(&["امسك كليك", "ثبت كليك", "اسحب", "drag", "mouse down", "hold click"]) {
+            win32::mouse_hold(false);
+            return Some(None);
+        }
+        if hit(&["سيب كليك", "فك كليك", "سيب الماوس", "mouse up", "release", "drop"]) {
+            win32::mouse_release(false);
+            win32::mouse_release(true);
+            return Some(None);
+        }
+        if hit(&["اضغط", "كليك", "touch"]) {
+            win32::click(false, false);
+            return Some(None);
+        }
+        if hit(&["انزل", "اسكرول تحت", "نزل الصفحه", "scroll down"]) {
+            win32::scroll(-5);
+            return Some(None);
+        }
+        if hit(&["اطلع", "اسكرول فوق", "طلع الصفحه", "scroll up"]) {
+            win32::scroll(5);
+            return Some(None);
+        }
+        if hit(&["حرك يمين", "يمين شويه", "mouse right"]) {
+            win32::nudge(60, 0);
+            return Some(None);
+        }
+        if hit(&["حرك يسار", "يسار شويه", "mouse left"]) {
+            win32::nudge(-60, 0);
+            return Some(None);
+        }
+        if hit(&["حرك فوق", "فوق شويه", "mouse up"]) {
+            win32::nudge(0, -60);
+            return Some(None);
+        }
+        if hit(&["حرك تحت", "تحت شويه", "mouse down"]) {
+            win32::nudge(0, 60);
+            return Some(None);
+        }
+
+        // --- تعديل آخر جملة اتقالت (Talon phrase editing) ---
+        if hit(&["امسح اخر جمله", "احذف اخر جمله", "امسح الجمله", "scratch that", "scratch"])
+            && self.last_written_len > 0
+        {
             win32::backspace_n(self.last_written_len);
             self.last_written_len = 0;
-            return true;
+            self.last_written_text.clear();
+            return Some(None);
         }
-        if hit(&["علي الصوت", "ارفع الصوت", "زود الصوت"]) {
+        if hit(&["كرر اخر جمله", "عيد اخر جمله", "say again", "repeat phrase"])
+            && !self.last_written_text.is_empty()
+        {
+            let again = self.last_written_text.trim().to_string();
+            self.write_text(&again);
+            return Some(None);
+        }
+        if hit(&["حطها بين قوسين", "wrap parens"]) && !self.last_written_text.is_empty() {
+            let body = self.last_written_text.trim().to_string();
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&format!("({})", body));
+            return Some(None);
+        }
+        if hit(&["حطها بين تنصيص", "wrap quotes"]) && !self.last_written_text.is_empty() {
+            let body = self.last_written_text.trim().to_string();
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&format!("\"{}\"", body));
+            return Some(None);
+        }
+        if hit(&["حولها سنيك", "snake that"]) && !self.last_written_text.is_empty() {
+            let body = formatters::apply("snake_case", self.last_written_text.trim());
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&body);
+            return Some(None);
+        }
+        if hit(&["حولها كامل", "camel that"]) && !self.last_written_text.is_empty() {
+            let body = formatters::apply("camelCase", self.last_written_text.trim());
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&body);
+            return Some(None);
+        }
+
+        // --- إعادة تنسيق النص المحدد أو آخر جملة ---
+        if hit(&["نسق النص", "رتب النص", "reformat text"]) && !self.last_written_text.is_empty() {
+            let body = crate::spacing::reformat_text(self.last_written_text.trim(), "clean");
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&body);
+            return Some(None);
+        }
+        if hit(&["سطر واحد", "one line"]) && !self.last_written_text.is_empty() {
+            let body = crate::spacing::reformat_text(self.last_written_text.trim(), "single");
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&body);
+            return Some(None);
+        }
+        if hit(&["قسم فقرات", "split paragraphs"]) && !self.last_written_text.is_empty() {
+            let body = crate::spacing::reformat_text(self.last_written_text.trim(), "paragraphs");
+            win32::backspace_n(self.last_written_len);
+            self.write_text(&body);
+            return Some(None);
+        }
+
+        // --- الصوت والميديا ولقطات الشاشة ---
+        if hit(&["علي الصوت", "ارفع الصوت", "زود الصوت", "volume up"]) {
             for _ in 0..3 {
                 win32::send_chord(&["volup".into()]);
             }
-            return true;
+            return Some(None);
         }
-        if hit(&["وطي الصوت", "خفض الصوت", "نزل الصوت"]) {
+        if hit(&["وطي الصوت", "خفض الصوت", "نزل الصوت", "volume down"]) {
             for _ in 0..3 {
                 win32::send_chord(&["voldown".into()]);
             }
-            return true;
+            return Some(None);
         }
-        if hit(&["اكتم الصوت", "كتم الصوت", "ميوت"]) {
+        if hit(&["اكتم الصوت", "كتم الصوت", "ميوت", "mute"]) {
             win32::send_chord(&["volmute".into()]);
-            return true;
+            return Some(None);
         }
-        if hit(&["شغل الموسيقي", "وقف الموسيقي", "بلاي"]) {
+        if hit(&["شغل الموسيقي", "وقف الموسيقي", "بلاي", "play pause", "media play"]) {
             win32::send_chord(&["playpause".into()]);
-            return true;
+            return Some(None);
         }
-        if hit(&["لقطه شاشه", "صور الشاشه", "سكرين شوت"]) {
+        if hit(&["التراك الجاي", "الاغنيه اللي بعدها", "اللي بعده ميديا", "next track", "media next"]) {
+            win32::send_chord(&["medianext".into()]);
+            return Some(None);
+        }
+        if hit(&["التراك اللي قبله", "الاغنيه اللي قبلها", "previous track", "prev track", "media prev"]) {
+            win32::send_chord(&["mediaprev".into()]);
+            return Some(None);
+        }
+        if hit(&["وقف الميديا", "stop media"]) {
+            win32::send_chord(&["mediastop".into()]);
+            return Some(None);
+        }
+        if hit(&["لقطه شاشه كامله", "صور الشاشه كامله", "full screenshot"]) {
+            win32::send_chord(&["win".into(), "printscr".into()]);
+            return Some(None);
+        }
+        if hit(&["لقطه شاشه", "صور الشاشه", "سكرين شوت", "screenshot", "snip screen"]) {
             win32::send_chord(&["win".into(), "shift".into(), "s".into()]);
-            return true;
+            return Some(None);
         }
-        if hit(&["سطح المكتب", "صغر الكل", "اخفي النوافذ"]) {
+        if hit(&["سطح المكتب", "صغر الكل", "اخفي النوافذ", "show desktop"]) {
             win32::send_chord(&["win".into(), "d".into()]);
-            return true;
+            return Some(None);
         }
-        if hit(&["اقفل الشاشه", "قفل الشاشه", "قفل الجهاز"]) {
+
+        // --- أوامر خطيرة بنافذة أمان 400ms ---
+        if hit(&["اقفل الشاشه", "قفل الشاشه", "قفل الجهاز", "lock screen"]) {
             self.arm_pending(text, |_r| {
                 win32::lock_screen();
                 None
             });
-            return true;
+            return Some(None);
         }
-        if hit(&["اقفل النافذه", "اغلق النافذه", "اقفل البرنامج"]) {
+        if hit(&["اقفل النافذه", "اغلق النافذه", "اقفل البرنامج", "close window"]) {
             self.arm_pending(text, |_r| {
                 win32::send_chord(&["alt".into(), "f4".into()]);
                 None
             });
-            return true;
+            return Some(None);
         }
-        if let Some(note_body) = tail_after_prefix(text, &norm, &["سجل ملاحظه ", "اكتب ملاحظه ", "ملاحظه جديده "]) {
+        if hit(&["اقفل سطح المكتب", "close desktop"]) {
+            self.arm_pending(text, |_r| {
+                win32::send_chord(&["win".into(), "ctrl".into(), "f4".into()]);
+                None
+            });
+            return Some(None);
+        }
+
+        // --- فتح برامج ومواقع سريعة آمنة ---
+        if let Some(app_key) = match norm.as_str() {
+            "افتح المفكره" | "open notepad" => Some("notepad"),
+            "افتح الحاسبه" | "open calculator" => Some("calc"),
+            "افتح الرسام" | "open paint" => Some("paint"),
+            "افتح المتصفح" | "open browser" => Some("chrome"),
+            "افتح كود" | "open code" => Some("code"),
+            "افتح الطرفيه" | "open terminal" => Some("terminal"),
+            _ => None,
+        } {
+            user_commands::open_app(app_key);
+            return Some(None);
+        }
+        if let Some(url) = match norm.as_str() {
+            "افتح واتساب" | "open whatsapp" => Some("https://web.whatsapp.com"),
+            "افتح جيميل" | "open gmail" => Some("https://mail.google.com"),
+            "افتح جيتهب" | "open github" => Some("https://github.com"),
+            "افتح يوتيوب" | "open youtube" => Some("https://www.youtube.com"),
+            _ => None,
+        } {
+            user_commands::open_url(url);
+            return Some(None);
+        }
+
+        // --- ملاحظات وبحث ويب ---
+        if let Some(note_body) = tail_after_prefix(text, &norm, &["سجل ملاحظه ", "اكتب ملاحظه ", "ملاحظه جديده ", "add note "]) {
             append_note(&self.notes_dir, &note_body);
-            return true;
+            return Some(None);
         }
-        if let Some(q) = tail_after_prefix(text, &norm, &["ابحث في جوجل عن ", "دور في جوجل علي ", "جوجل "]) {
+        if let Some(q) = tail_after_prefix(text, &norm, &["ابحث في جوجل عن ", "دور في جوجل علي ", "جوجل ", "google "]) {
             let url = format!("https://www.google.com/search?q={}", crate::talon_rules::url_encode(&q));
             user_commands::open_url(&url);
-            return true;
+            return Some(None);
         }
-        if let Some(q) = tail_after_prefix(text, &norm, &["ترجم ", "ترجملي "]) {
+        if let Some(q) = tail_after_prefix(text, &norm, &["ابحث في يوتيوب عن ", "شغل علي يوتيوب ", "يوتيوب ", "youtube "]) {
+            let url = format!("https://www.youtube.com/results?search_query={}", crate::talon_rules::url_encode(&q));
+            user_commands::open_url(&url);
+            return Some(None);
+        }
+        if let Some(q) = tail_after_prefix(text, &norm, &["ابحث في ويكيبيديا عن ", "ويكيبيديا ", "wikipedia "]) {
+            let url = format!("https://ar.wikipedia.org/wiki/Special:Search?search={}", crate::talon_rules::url_encode(&q));
+            user_commands::open_url(&url);
+            return Some(None);
+        }
+        if let Some(q) = tail_after_prefix(text, &norm, &["خرايط ", "خرائط ", "google maps "]) {
+            let url = format!("https://www.google.com/maps/search/{}", crate::talon_rules::url_encode(&q));
+            user_commands::open_url(&url);
+            return Some(None);
+        }
+        if let Some(q) = tail_after_prefix(text, &norm, &["ترجم ", "ترجملي ", "translate "]) {
             let url = format!(
                 "https://translate.google.com/?sl=auto&tl=ar&text={}",
                 crate::talon_rules::url_encode(&q)
             );
             user_commands::open_url(&url);
-            return true;
+            return Some(None);
         }
-        if hit(&["تاريخ اليوم", "التاريخ"]) {
+
+        // --- التاريخ والوقت ---
+        if hit(&["تاريخ ووقت", "التاريخ والوقت", "date time", "timestamp"]) {
+            let (_, _, dt, _, _, _, _) = storage::local_stamp();
+            self.write_text(&dt);
+            return Some(None);
+        }
+        if hit(&["تاريخ اليوم", "التاريخ", "today date", "insert date"]) {
             let (d, _, _, _, _, _, _) = storage::local_stamp();
             self.write_text(&d);
-            return true;
+            return Some(None);
         }
-        if hit(&["الساعه كام", "الوقت"]) {
+        if hit(&["الساعه كام", "الوقت", "insert time"]) {
             let (_, t, _, _, _, _, _) = storage::local_stamp();
             self.write_text(&t);
-            return true;
+            return Some(None);
         }
-        if hit(&["يوم ايه النهارده", "النهارده يوم ايه", "يوم الاسبوع"]) {
+        if hit(&["يوم ايه النهارده", "النهارده يوم ايه", "يوم الاسبوع", "day of week"]) {
             let (_, _, _, _, _, _, w) = storage::local_stamp();
             self.write_text(w);
-            return true;
+            return Some(None);
         }
+
+        // --- سلاسل الأوامر، القواعد الرقمية، والاختصارات الحرة (عربي + إنجليزي Talon) ---
         if let Some(chain) = grammar::resolve_chain(text) {
             for a in &chain {
                 self.exec_grammar(a);
             }
-            return true;
+            return Some(None);
+        }
+        if let Some(chord) = grammar::parse_free_chord(text) {
+            self.exec_grammar(&chord);
+            return Some(None);
         }
         if let Some(act) = grammar::match_grammar(text) {
-            return self.exec_grammar(&act);
+            if self.exec_grammar(&act) {
+                return Some(None);
+            }
         }
-        false
+        None
     }
 
     pub fn handle_text(&mut self, text: &str, window_title: &str) -> Option<RouterSideEffect> {
@@ -405,9 +571,9 @@ impl Router {
         let combined = trim_words(&format!("{} {}", self.cmd_buf, text), 8);
         self.cmd_buf = combined.clone();
 
-        if self.handle_mouse_and_system(&combined, true) {
+        if let Some(eff) = self.handle_mouse_and_system(&combined, true) {
             self.cmd_buf.clear();
-            return None;
+            return eff;
         }
         if let Some(meta) = commands::match_meta(&combined, "command") {
             self.cmd_buf.clear();
@@ -552,8 +718,8 @@ impl Router {
             });
             return None;
         }
-        if self.handle_mouse_and_system(text, false) {
-            return None;
+        if let Some(eff) = self.handle_mouse_and_system(text, false) {
+            return eff;
         }
         if let Some(meta) = commands::match_meta(text, "dictate") {
             let (k, v) = (meta.kind, meta.value);

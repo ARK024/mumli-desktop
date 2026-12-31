@@ -1158,6 +1158,8 @@ fn run_windows_tray(args: Args) -> i32 {
                                                     router.lang = l.into();
                                                 }
                                                 RouterSideEffect::StopDictation => {
+                                                    win32::mouse_release(false);
+                                                    win32::mouse_release(true);
                                                     if let Some(mic) = active_mic.take() {
                                                         mic.stop();
                                                     }
@@ -1167,6 +1169,8 @@ fn run_windows_tray(args: Args) -> i32 {
                                                     }
                                                     break;
                                                 }
+                                                RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
+                                                RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
                                                 RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
                                             }
                                         }
@@ -1198,12 +1202,16 @@ fn run_windows_tray(args: Args) -> i32 {
                                         router.lang = l.into();
                                     }
                                     RouterSideEffect::StopDictation => {
+                                        win32::mouse_release(false);
+                                        win32::mouse_release(true);
                                         if let Some(mic) = active_mic.take() {
                                             mic.stop();
                                         }
                                         tray.set_recording(false);
                                         break;
                                     }
+                                    RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
+                                    RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
                                     RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
                                 }
                             }
@@ -1265,6 +1273,8 @@ fn run_windows_tray(args: Args) -> i32 {
                             }
                         }
                         if active_mic.is_none() {
+                            win32::mouse_release(false);
+                            win32::mouse_release(true);
                             audio_rx = None;
                             rec_started = None;
                             if !router.typed_text.is_empty() {
@@ -1470,6 +1480,52 @@ mod tests {
             user_commands::detect_profile("main.py - Visual Studio Code").map(|p| p.name),
             Some("برمجة")
         );
+    }
+
+    #[test]
+    fn test_bilingual_talon_commands_and_profiles() {
+        assert_eq!(commands::match_cmd("slap", "command").map(|(_, a)| a), Some(&["@enter"][..]));
+        assert_eq!(commands::match_cmd("chuck word", "command").map(|(_, a)| a), Some(&["@ctrl+backspace"][..]));
+        assert_eq!(commands::match_cmd("snap right", "command").map(|(_, a)| a), Some(&["@win+right"][..]));
+        assert_eq!(commands::match_cmd("نافذة يسار", "command").map(|(_, a)| a), Some(&["@win+left"][..]));
+        assert_eq!(commands::match_cmd("كبر النافذة", "command").map(|(_, a)| a), Some(&["@win+up"][..]));
+        assert_eq!(commands::match_cmd("مدير المهام", "command").map(|(_, a)| a), Some(&["@ctrl+shift+esc"][..]));
+        assert_eq!(commands::match_cmd("بين قوسين", "command").map(|(_, a)| a), Some(&["()", "@left"][..]));
+        assert_eq!(commands::match_cmd("dubstring", "code").map(|(_, a)| a), Some(&["\"\"", "@left"][..]));
+        assert_eq!(commands::match_cmd("command palette", "code").map(|(_, a)| a), Some(&["@ctrl+shift+p"][..]));
+        assert_eq!(commands::match_symbol("بين تنصيص عربي").map(|(_, a)| a), Some(&["«»", "@left"][..]));
+        assert_eq!(commands::match_symbol("دولار").map(|(_, a)| a), Some(&["$"][..]));
+
+        assert!(commands::match_symbol("copy").is_none());
+        assert!(commands::match_symbol("open").is_none());
+        assert!(commands::match_symbol("close").is_none());
+
+        let c1 = grammar::parse_free_chord("كنترول شيفت تي").unwrap();
+        assert_eq!(c1.keys, vec!["ctrl", "shift", "t"]);
+        let c2 = grammar::parse_free_chord("control shift t").unwrap();
+        assert_eq!(c2.keys, vec!["ctrl", "shift", "t"]);
+        let c3 = grammar::parse_free_chord("آلت إف 4").unwrap();
+        assert_eq!(c3.keys, vec!["alt", "f4"]);
+        assert!(grammar::parse_free_chord("ذهبت اليوم إلى العمل").is_none());
+
+        let ch = grammar::resolve_chain("حدد الكل ثم انسخ ثم تاب ثم الصق").unwrap();
+        assert_eq!(ch.len(), 4);
+        let ch_en = grammar::resolve_chain("select all then copy and then slap").unwrap();
+        assert_eq!(ch_en.len(), 3);
+
+        let sel = grammar::match_grammar("حدد 3 كلمات").unwrap();
+        assert_eq!(sel.count, 3);
+        assert_eq!(sel.keys, vec!["ctrl", "shift", "left"]);
+        let dl = grammar::match_grammar("delete 2 lines").unwrap();
+        assert_eq!(dl.count, 2);
+        assert_eq!(dl.keys, vec!["ctrl", "shift", "k"]);
+
+        assert_eq!(user_commands::detect_profile("WhatsApp").map(|p| p.name), Some("محادثة"));
+        assert_eq!(user_commands::detect_profile("File Explorer").map(|p| p.name), Some("ملفات"));
+        assert_eq!(user_commands::detect_profile("report.pdf - Acrobat").map(|p| p.name), Some("PDF"));
+        assert!(user_commands::match_app_command("تبويب خفي", "Google Chrome", false).is_some());
+        assert!(user_commands::match_app_command("new folder", "File Explorer", false).is_some());
+        assert!(user_commands::match_app_command("next page", "book.pdf - SumatraPDF", false).is_some());
     }
 
     #[test]

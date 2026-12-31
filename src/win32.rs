@@ -25,6 +25,8 @@ pub mod imp {
     pub const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
     pub const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
     pub const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    pub const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    pub const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     pub const SW_RESTORE: i32 = 9;
     pub const SW_SHOW: i32 = 5;
@@ -652,7 +654,15 @@ pub mod imp {
             "voldown" => (0xAE, true),
             "volmute" => (0xAD, true),
             "playpause" => (0xB3, true),
+            "medianext" => (0xB0, true),
+            "mediaprev" => (0xB1, true),
+            "mediastop" => (0xB2, true),
             "printscr" => (0x2C, true),
+            "insert" => (0x2D, true),
+            "apps" => (0x5D, true),
+            "capslock" => (0x14, false),
+            "plus" | "+" => (0xBB, false),
+            "minus" => (0xBD, false),
             "/" => (0xBF, false),
             ";" => (0xBA, false),
             "=" => (0xBB, false),
@@ -740,6 +750,34 @@ pub mod imp {
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
         }
+        true
+    }
+
+    pub fn middle_click() -> bool {
+        unsafe {
+            mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0);
+            mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0);
+        }
+        true
+    }
+
+    pub fn mouse_hold(right: bool) -> bool {
+        let flag = if right {
+            MOUSEEVENTF_RIGHTDOWN
+        } else {
+            MOUSEEVENTF_LEFTDOWN
+        };
+        unsafe { mouse_event(flag, 0, 0, 0, 0) };
+        true
+    }
+
+    pub fn mouse_release(right: bool) -> bool {
+        let flag = if right {
+            MOUSEEVENTF_RIGHTUP
+        } else {
+            MOUSEEVENTF_LEFTUP
+        };
+        unsafe { mouse_event(flag, 0, 0, 0, 0) };
         true
     }
 
@@ -1532,6 +1570,18 @@ pub fn lock_screen() -> bool {
 }
 #[cfg(not(windows))]
 pub fn click(_right: bool, _double: bool) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn middle_click() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn mouse_hold(_right: bool) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn mouse_release(_right: bool) -> bool {
     false
 }
 #[cfg(not(windows))]

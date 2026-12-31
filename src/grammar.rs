@@ -142,19 +142,49 @@ struct Rule<'a> {
 
 const RULES: &[Rule<'static>] = &[
     Rule {
-        phrases: &["امسح كلمات", "امسح كلمه", "احذف كلمات", "احذف كلمه", "امسح اخر كلمات", "امسح اخر كلمه", "delete words", "delete word"],
+        phrases: &["امسح كلمات", "امسح كلمه", "احذف كلمات", "احذف كلمه", "امسح اخر كلمات", "امسح اخر كلمه", "delete words", "delete word", "chuck words", "chuck word"],
         label: "⌫ مسح {n} كلمة",
         kind: GrammarKind::Chord,
         keys: &["ctrl", "backspace"],
     },
     Rule {
-        phrases: &["امسح حروف", "امسح حرف", "احذف حروف", "احذف حرف", "امسح احرف", "delete chars", "backspace"],
+        phrases: &["امسح حروف", "امسح حرف", "احذف حروف", "احذف حرف", "امسح احرف", "delete chars", "backspace", "junk"],
         label: "⌫ مسح {n} حرف",
         kind: GrammarKind::Chord,
         keys: &["backspace"],
     },
     Rule {
-        phrases: &["انزل سطور", "انزل سطر", "سطر جديد", "سطور جديده", "سطور", "new lines", "new line", "enter", "lines"],
+        phrases: &["امسح سطور", "امسح سطر", "احذف سطور", "احذف سطر", "delete lines", "delete line", "chuck lines", "clear lines"],
+        label: "⌫ مسح {n} سطر",
+        kind: GrammarKind::Chord,
+        keys: &["ctrl", "shift", "k"],
+    },
+    Rule {
+        phrases: &["حدد كلمات يمين", "حدد كلمه يمين", "extend words right", "select words right"],
+        label: "⬚ تحديد {n} كلمة يمين",
+        kind: GrammarKind::Chord,
+        keys: &["ctrl", "shift", "right"],
+    },
+    Rule {
+        phrases: &["حدد كلمات يسار", "حدد كلمه يسار", "حدد كلمات", "حدد كلمه", "extend words left", "select words left", "select words"],
+        label: "⬚ تحديد {n} كلمة",
+        kind: GrammarKind::Chord,
+        keys: &["ctrl", "shift", "left"],
+    },
+    Rule {
+        phrases: &["حدد حروف يمين", "extend chars right", "select chars right"],
+        label: "⬚ تحديد {n} حرف يمين",
+        kind: GrammarKind::Chord,
+        keys: &["shift", "right"],
+    },
+    Rule {
+        phrases: &["حدد حروف يسار", "حدد حروف", "extend chars left", "select chars left", "select chars"],
+        label: "⬚ تحديد {n} حرف",
+        kind: GrammarKind::Chord,
+        keys: &["shift", "left"],
+    },
+    Rule {
+        phrases: &["انزل سطور", "انزل سطر", "سطر جديد", "سطور جديده", "سطور", "new lines", "new line", "enter", "lines", "slap"],
         label: "⏎ {n} سطر جديد",
         kind: GrammarKind::Chord,
         keys: &["enter"],
@@ -342,12 +372,12 @@ pub fn match_grammar(heard: &str) -> Option<GrammarAction> {
 pub fn resolve_chain(heard: &str) -> Option<Vec<GrammarAction>> {
     let norm = arabic_indic_to_ascii(&normalize(heard));
     let parts: Vec<String> = split_by_chain(&norm);
-    if parts.len() < 2 || parts.len() > 5 {
+    if parts.len() < 2 || parts.len() > 6 {
         return None;
     }
     let mut actions = Vec::with_capacity(parts.len());
     for part in parts {
-        if let Some(a) = match_grammar(&part) {
+        if let Some(a) = match_grammar(&part).or_else(|| parse_free_chord(&part)) {
             actions.push(a);
             continue;
         }
@@ -368,6 +398,116 @@ pub fn resolve_chain(heard: &str) -> Option<Vec<GrammarAction>> {
         return None;
     }
     Some(actions)
+}
+
+/// نطق أي اختصار كيبورد حر بالعربية أو الإنجليزية بأسلوب Talon:
+/// مثل: «كنترول شيفت تي» · «control shift t» · «آلت إف 4» · «ويندوز دي».
+/// يتطلّب على الأقل مُعدّلًا واحدًا (ctrl/alt/shift/win) + مفتاحًا صالحًا لمنع التعارض مع الكلام العادي.
+pub fn parse_free_chord(heard: &str) -> Option<GrammarAction> {
+    let norm = arabic_indic_to_ascii(&normalize(heard));
+    let norm = norm
+        .strip_prefix("اضغط ")
+        .or_else(|| norm.strip_prefix("دوس "))
+        .or_else(|| norm.strip_prefix("press "))
+        .or_else(|| norm.strip_prefix("key "))
+        .unwrap_or(&norm);
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.len() < 2 || tokens.len() > 5 {
+        return None;
+    }
+    let mut mods: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let m = match tokens[i] {
+            "كنترول" | "كونترول" | "control" | "ctrl" => Some("ctrl"),
+            "الت" | "آلت" | "alt" | "option" => Some("alt"),
+            "شيفت" | "شيف" | "shift" => Some("shift"),
+            "ويندوز" | "ويندو" | "سوبر" | "super" | "win" | "windows" => Some("win"),
+            _ => None,
+        };
+        if let Some(mod_key) = m {
+            if !mods.iter().any(|x| x == mod_key) {
+                mods.push(mod_key.to_string());
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if mods.is_empty() || i >= tokens.len() {
+        return None;
+    }
+    let rest = tokens[i..].join(" ");
+    let key = parse_key_name(&rest)?;
+    let mut keys = mods;
+    keys.push(key);
+    let label = format!("⌨ {}", keys.join("+"));
+    Some(GrammarAction {
+        kind: GrammarKind::Chord,
+        label,
+        keys,
+        count: 1,
+        text: String::new(),
+    })
+}
+
+fn parse_key_name(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if let Some(tail) = trimmed
+        .strip_prefix("اف ")
+        .or_else(|| trimmed.strip_prefix("ف "))
+        .or_else(|| trimmed.strip_prefix("f "))
+        && let Some(n) = parse_number(tail)
+        && (1..=12).contains(&n)
+    {
+        return Some(format!("f{}", n));
+    }
+    if let Some(tail) = trimmed.strip_prefix('f')
+        && tail.chars().all(|c| c.is_ascii_digit())
+        && let Ok(n) = tail.parse::<usize>()
+        && (1..=12).contains(&n)
+    {
+        return Some(format!("f{}", n));
+    }
+    let mapped = match trimmed {
+        "انتر" | "enter" | "slap" | "ادخل" => "enter",
+        "اسبيس" | "سبيس" | "مسافه" | "space" => "space",
+        "تاب" | "tab" => "tab",
+        "اسكيب" | "سكيب" | "esc" | "escape" => "esc",
+        "ديليت" | "del" | "delete" => "delete",
+        "باك" | "باكسبيس" | "باك سبيس" | "backspace" | "junk" => "backspace",
+        "هوم" | "home" => "home",
+        "اند" | "end" => "end",
+        "يمين" | "right" => "right",
+        "يسار" | "شمال" | "left" => "left",
+        "فوق" | "up" => "up",
+        "تحت" | "down" => "down",
+        "موجب" | "زايد" | "زائد" | "plus" => "plus",
+        "ناقص" | "سالب" | "minus" => "minus",
+        "يساوي" | "equals" => "=",
+        "فاصله" | "comma" => ",",
+        "نقطه" | "dot" | "period" => ".",
+        "سلاش" | "slash" => "/",
+        "باك سلاش" | "backslash" => "\\",
+        "اي" | "ايه" => "a",
+        "بي" => "b",
+        "سي" => "c",
+        "دي" => "d",
+        "او" => "o",
+        "تي" => "t",
+        "في" => "v",
+        "اكس" => "x",
+        "زد" | "زي" => "z",
+        "واي" => "y",
+        "اس" => "s",
+        "اف" => "f",
+        "بيج اب" | "page up" | "pgup" => "pgup",
+        "بيج داون" | "page down" | "pgdn" => "pgdn",
+        "برنت" | "printscr" => "printscr",
+        t if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() => return Some(t.to_string()),
+        _ => return None,
+    };
+    Some(mapped.to_string())
 }
 
 fn split_by_chain(norm: &str) -> Vec<String> {

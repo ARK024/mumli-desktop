@@ -396,6 +396,17 @@ pub mod imp {
         }
     }
 
+    pub fn hide_window() {
+        if let Some(hm) = UI_HWND.get()
+            && let Ok(h) = hm.lock()
+            && *h != 0
+        {
+            unsafe {
+                ShowWindow(*h as *mut c_void, SW_HIDE);
+            }
+        }
+    }
+
     pub fn close_window() {
         if let Some(hm) = UI_HWND.get()
             && let Ok(h) = hm.lock()
