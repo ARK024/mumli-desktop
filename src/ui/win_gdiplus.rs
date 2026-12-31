@@ -32,6 +32,7 @@ pub mod imp {
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
@@ -397,6 +398,7 @@ pub mod imp {
     static DROP_TX: OnceLock<Mutex<Option<Sender<std::path::PathBuf>>>> = OnceLock::new();
     static UI_HWND: OnceLock<Mutex<usize>> = OnceLock::new();
     static OVERLAY_HWND: OnceLock<Mutex<usize>> = OnceLock::new();
+    static GRID_HWND: OnceLock<Mutex<usize>> = OnceLock::new();
 
     pub fn update_state(f: impl FnOnce(&mut UiState)) {
         if let Some(m) = UI_STATE.get()
@@ -415,6 +417,28 @@ pub mod imp {
             && *h != 0
         {
             unsafe { PostMessageW(*h as *mut c_void, WM_USER_REFRESH, 0, 0) };
+        }
+        if let Some(gm) = GRID_HWND.get()
+            && let Ok(h) = gm.lock()
+            && *h != 0
+        {
+            unsafe { PostMessageW(*h as *mut c_void, WM_USER_REFRESH, 0, 0) };
+        }
+    }
+
+    pub fn set_grid_visible(show: bool) {
+        if let Some(gm) = GRID_HWND.get()
+            && let Ok(h) = gm.lock()
+            && *h != 0
+        {
+            unsafe {
+                if show {
+                    ShowWindow(*h as *mut c_void, SW_SHOWNOACTIVATE);
+                    InvalidateRect(*h as *mut c_void, std::ptr::null(), 0);
+                } else {
+                    ShowWindow(*h as *mut c_void, SW_HIDE);
+                }
+            }
         }
     }
 
@@ -458,6 +482,12 @@ pub mod imp {
     }
 
     pub fn close_window() {
+        if let Some(gm) = GRID_HWND.get()
+            && let Ok(h) = gm.lock()
+            && *h != 0
+        {
+            unsafe { PostMessageW(*h as *mut c_void, WM_DESTROY, 0, 0) };
+        }
         if let Some(om) = OVERLAY_HWND.get()
             && let Ok(h) = om.lock()
             && *h != 0
@@ -630,6 +660,51 @@ pub mod imp {
         }
     }
 
+    unsafe extern "system" fn grid_wndproc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+    ) -> isize {
+        match msg {
+            WM_PAINT => {
+                unsafe {
+                    let mut ps: PaintStruct = zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let mut rc: Rect = zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    let mem = CreateCompatibleDC(hdc);
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    let old = SelectObject(mem, bmp);
+                    let mut g: *mut c_void = std::ptr::null_mut();
+                    GdipCreateFromHDC(mem, &mut g);
+                    GdipSetSmoothingMode(g, SMOOTHING_ANTI_ALIAS);
+                    GdipSetTextRenderingHint(g, TEXT_CLEAR_TYPE);
+                    let mut canvas = GdipCanvas { g };
+                    if let Some(m) = UI_STATE.get()
+                        && let Ok(st) = m.lock()
+                    {
+                        st.render_mouse_grid(&mut canvas, w as f64, h as f64);
+                    }
+                    GdipDeleteGraphics(g);
+                    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, 0x00CC_0020);
+                    SelectObject(mem, old);
+                    DeleteObject(bmp);
+                    DeleteDC(mem);
+                    EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_USER_REFRESH => {
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
     pub fn run_window_loop(
         initial: UiState,
         tx: Sender<UiAction>,
@@ -739,6 +814,43 @@ pub mod imp {
                     }
                     SetLayeredWindowAttributes(ov_hwnd, 0, 238, LWA_ALPHA);
                     let _ = OVERLAY_HWND.set(Mutex::new(ov_hwnd as usize));
+                }
+            }
+
+            // إنشاء نافذة شبكة الماوس الشفّافة القابلة للنقر خلالها (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+            let gr_cls = to_wide("MumliRsGridClass");
+            let gr_wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(grid_wndproc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512 as *const u16),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: gr_cls.as_ptr(),
+            };
+            if RegisterClassW(&gr_wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
+                let scr_w = GetSystemMetrics(0).max(640);
+                let scr_h = GetSystemMetrics(1).max(480);
+                let gr_hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    gr_cls.as_ptr(),
+                    to_wide("Mumli Mouse Grid").as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    scr_w,
+                    scr_h,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    std::ptr::null_mut(),
+                );
+                if !gr_hwnd.is_null() {
+                    SetLayeredWindowAttributes(gr_hwnd, 0, 185, LWA_ALPHA);
+                    let _ = GRID_HWND.set(Mutex::new(gr_hwnd as usize));
                 }
             }
             let mut msg: Msg = zeroed();

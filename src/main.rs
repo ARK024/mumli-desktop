@@ -13,6 +13,7 @@ mod formatters;
 mod grammar;
 mod json;
 mod mf_audio;
+mod mouse_grid;
 mod router;
 mod spacing;
 mod storage;
@@ -400,6 +401,7 @@ fn run_windows_tray(args: Args) -> i32 {
     initial_ui.engine_ready = false;
     initial_ui.ram_mb = win32::process_ram_mb();
     initial_ui.mics = win32::list_mic_devices();
+    initial_ui.autostart = win32::is_autostart_enabled();
     initial_ui.history = storage::load_history(&ddir);
     std::thread::Builder::new()
         .name("mumli-gui".into())
@@ -603,6 +605,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         router.cancel_pending();
                         tray.set_recording(false);
                         ui::win_gdiplus::set_overlay_visible(false);
+                        ui::win_gdiplus::set_grid_visible(false);
                         if settings.beep {
                             win32::play_chime(false);
                         }
@@ -719,6 +722,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         u.toast = Some("تم إلغاء الإملاء".into());
                     });
                     ui::win_gdiplus::set_overlay_visible(false);
+                    ui::win_gdiplus::set_grid_visible(false);
                 }
                 ui::UiAction::CopyLive => {
                     let txt = router.typed_text.clone();
@@ -826,6 +830,22 @@ fn run_windows_tray(args: Args) -> i32 {
                         win32::play_chime(true);
                     }
                     refresh_ui_settings(&settings, None);
+                }
+                ui::UiAction::ToggleAutostart => {
+                    let want = !win32::is_autostart_enabled();
+                    let ok = win32::set_autostart(want);
+                    let now = win32::is_autostart_enabled();
+                    let msg = if ok && now {
+                        "✓ تم تفعيل التشغيل التلقائي مع ويندوز"
+                    } else if ok {
+                        "تم إلغاء التشغيل التلقائي مع ويندوز"
+                    } else {
+                        "⚠ تعذّر تعديل إعداد التشغيل التلقائي"
+                    };
+                    ui::win_gdiplus::update_state(|u| {
+                        u.autostart = now;
+                        u.toast = Some(msg.into());
+                    });
                 }
                 ui::UiAction::CycleMic => {
                     let mics = win32::list_mic_devices();
@@ -1254,6 +1274,11 @@ fn run_windows_tray(args: Args) -> i32 {
                                                 }
                                                 RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
                                                 RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
+                                                RouterSideEffect::GridUpdate(gs) => {
+                                                    let show = gs.active;
+                                                    ui::win_gdiplus::update_state(|u| u.grid = gs);
+                                                    ui::win_gdiplus::set_grid_visible(show);
+                                                }
                                                 RouterSideEffect::Notify(t, m) => {
                                                     let sleeping = router.sleeping;
                                                     tray.set_visual(if sleeping {
@@ -1323,6 +1348,11 @@ fn run_windows_tray(args: Args) -> i32 {
                                     }
                                     RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
                                     RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
+                                    RouterSideEffect::GridUpdate(gs) => {
+                                        let show = gs.active;
+                                        ui::win_gdiplus::update_state(|u| u.grid = gs);
+                                        ui::win_gdiplus::set_grid_visible(show);
+                                    }
                                     RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
                                 }
                             }
@@ -1387,6 +1417,8 @@ fn run_windows_tray(args: Args) -> i32 {
                             win32::mouse_release(false);
                             win32::mouse_release(true);
                             ui::win_gdiplus::set_overlay_visible(false);
+                    ui::win_gdiplus::set_grid_visible(false);
+                            ui::win_gdiplus::set_grid_visible(false);
                             audio_rx = None;
                             rec_started = None;
                             if !router.typed_text.is_empty() {
@@ -1513,6 +1545,16 @@ fn run_screenshots(out_dir: &Path) -> i32 {
         return 1;
     }
     println!("SAVED {}", ov_p.display());
+
+    // لقطة شبكة الماوس التفاعلية 3×3 (مُقرّبة على المربع 5)
+    st.grid.open(960, 540);
+    let _ = st.grid.narrow(5);
+    let gr_p = out_dir.join("after_grid.png");
+    if let Err(e) = ui::cairo_backend::render_grid_to_png(&st, &gr_p) {
+        eprintln!("❌ after_grid.png: {}", e);
+        return 1;
+    }
+    println!("SAVED {}", gr_p.display());
     0
 }
 
@@ -1660,6 +1702,26 @@ mod tests {
         assert!(user_commands::match_app_command("تبويب خفي", "Google Chrome", false).is_some());
         assert!(user_commands::match_app_command("new folder", "File Explorer", false).is_some());
         assert!(user_commands::match_app_command("next page", "book.pdf - SumatraPDF", false).is_some());
+    }
+
+    #[test]
+    fn test_mouse_grid_state() {
+        let mut g = mouse_grid::MouseGridState::default();
+        g.open(900, 600);
+        assert!(g.active);
+        let c5 = g.narrow(5).unwrap();
+        assert_eq!(c5, (450, 300));
+        assert_eq!(g.rect.w, 300);
+        assert_eq!(g.rect.h, 200);
+        let _ = g.narrow(1).unwrap();
+        assert_eq!(g.rect.x, 300);
+        assert_eq!(g.rect.y, 200);
+        let back = g.step_back().unwrap();
+        assert_eq!(back, (450, 300));
+        assert_eq!(mouse_grid::MouseGridState::parse_digit("خمسة"), Some(5));
+        assert_eq!(mouse_grid::MouseGridState::parse_digit("nine"), Some(9));
+        g.close();
+        assert!(!g.active);
     }
 
     #[test]

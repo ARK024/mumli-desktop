@@ -796,6 +796,105 @@ pub mod imp {
         unsafe { SetCursorPos(pt.x + dx, pt.y + dy) != 0 }
     }
 
+    pub fn set_cursor(x: i32, y: i32) -> bool {
+        unsafe { SetCursorPos(x, y) != 0 }
+    }
+
+    pub fn screen_size() -> (i32, i32) {
+        unsafe extern "system" {
+            fn GetSystemMetrics(index: i32) -> i32;
+        }
+        unsafe { (GetSystemMetrics(0).max(640), GetSystemMetrics(1).max(480)) }
+    }
+
+    // --------------------- التشغيل التلقائي مع ويندوز (HKCU Run) --------------------- //
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: usize,
+            sub_key: *const u16,
+            options: u32,
+            sam: u32,
+            phk_result: *mut usize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: usize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            lp_type: *mut u32,
+            data: *mut u8,
+            cb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: usize,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: usize, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: usize) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE: &str = "MumliDesktop";
+
+    pub fn is_autostart_enabled() -> bool {
+        let sub = to_wide(RUN_SUBKEY);
+        let val = to_wide(RUN_VALUE);
+        let mut hkey: usize = 0;
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+            return false;
+        }
+        let mut cb: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut cb,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        rc == 0 && cb > 2
+    }
+
+    pub fn set_autostart(enabled: bool) -> bool {
+        let sub = to_wide(RUN_SUBKEY);
+        let val = to_wide(RUN_VALUE);
+        let mut hkey: usize = 0;
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey) } != 0 {
+            return false;
+        }
+        let ok = if enabled {
+            let exe = std::env::current_exe()
+                .map(|p| format!("\"{}\"", p.display()))
+                .unwrap_or_default();
+            if exe.is_empty() {
+                false
+            } else {
+                let w = to_wide(&exe);
+                let bytes = (w.len() * 2) as u32;
+                unsafe {
+                    RegSetValueExW(hkey, val.as_ptr(), 0, REG_SZ, w.as_ptr() as *const u8, bytes)
+                        == 0
+                }
+            }
+        } else {
+            let rc = unsafe { RegDeleteValueW(hkey, val.as_ptr()) };
+            rc == 0 || rc == 2 // ERROR_FILE_NOT_FOUND
+        };
+        unsafe { RegCloseKey(hkey) };
+        ok
+    }
+
     pub fn play_chime(start: bool) {
         let (freq, dur) = if start { (880, 65) } else { (520, 75) };
         std::thread::spawn(move || unsafe {
@@ -1647,6 +1746,22 @@ pub fn scroll(_lines: i32) -> bool {
 }
 #[cfg(not(windows))]
 pub fn nudge(_dx: i32, _dy: i32) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn set_cursor(_x: i32, _y: i32) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn screen_size() -> (i32, i32) {
+    (1920, 1080)
+}
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn set_autostart(_enabled: bool) -> bool {
     false
 }
 #[cfg(not(windows))]

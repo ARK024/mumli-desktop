@@ -39,6 +39,7 @@ pub enum UiAction {
     SetHotkey(&'static str),
     CycleMic,
     ToggleBeep,
+    ToggleAutostart,
     PickFile,
     CancelFile,
     CopyFile,
@@ -257,7 +258,9 @@ pub struct UiState {
     pub file_scroll: i32,
     pub file_error: String,
     pub mics: Vec<String>,
+    pub autostart: bool,
     pub overlay_flash: String,
+    pub grid: crate::mouse_grid::MouseGridState,
     pub history: Vec<(String, String)>,
     pub hover: Option<(f64, f64)>,
     pub toast: Option<String>,
@@ -290,7 +293,9 @@ impl UiState {
             file_scroll: 0,
             file_error: String::new(),
             mics: Vec::new(),
+            autostart: false,
             overlay_flash: String::new(),
+            grid: crate::mouse_grid::MouseGridState::default(),
             history: Vec::new(),
             hover: None,
             toast: None,
@@ -324,6 +329,48 @@ impl UiState {
 
     fn push_hit(&mut self, x: f64, y: f64, w: f64, h: f64, action: UiAction) {
         self.hits.push(HitBox { x, y, w, h, action });
+    }
+
+    /// رسم شبكة الماوس التفاعلية 3×3 (Talon-style Mouse Grid) — شفافة ولا تسرق التركيز
+    pub fn render_mouse_grid(&self, c: &mut dyn Canvas, width: f64, height: f64) {
+        c.fill_rect(0.0, 0.0, width, height, Color::rgba(11, 14, 20, 0.45));
+        let r = self.grid.rect;
+        let rx = r.x as f64;
+        let ry = r.y as f64;
+        let rw = r.w as f64;
+        let rh = r.h as f64;
+        let cw = rw / 3.0;
+        let ch = rh / 3.0;
+
+        // إبراز المربع النشط بحدود زرقاء واضحة
+        c.fill_rect(rx, ry, rw, rh, Color::rgba(59, 130, 246, 0.14));
+        c.stroke_round_rect(rx + 1.0, ry + 1.0, (rw - 2.0).max(2.0), (rh - 2.0).max(2.0), 4.0, Theme::DARK.accent_2, 2.5);
+
+        for row in 0..3 {
+            for col in 0..3 {
+                let digit = row * 3 + col + 1;
+                let cx = rx + col as f64 * cw;
+                let cy = ry + row as f64 * ch;
+                c.stroke_round_rect(cx, cy, cw, ch, 0.0, Color::rgba(255, 255, 255, 0.72), 1.5);
+                let sz = cw.min(ch).clamp(20.0, 56.0);
+                let bx = cx + (cw - sz) / 2.0;
+                let by = cy + (ch - sz) / 2.0;
+                c.fill_round_rect(bx, by, sz, sz, sz * 0.28, Color::rgba(15, 23, 42, 0.86));
+                c.stroke_round_rect(bx, by, sz, sz, sz * 0.28, Theme::DARK.accent_2, 1.5);
+                c.draw_text(
+                    &digit.to_string(),
+                    bx,
+                    by,
+                    sz,
+                    sz,
+                    (sz * 0.48).clamp(11.0, 26.0),
+                    true,
+                    Color::rgb(255, 255, 255),
+                    TextAlign::Center,
+                    false,
+                );
+            }
+        }
     }
 
     /// رسم كبسولة الـ Overlay العائمة غير السارقة للتركيز (Talon-style Mini HUD)
@@ -1245,14 +1292,14 @@ impl UiState {
             hx += pw + 8.0;
         }
 
-        // بطاقة 3: الملفات المتقدّمة والفحص الذاتي
+        // بطاقة 3: الملفات المتقدّمة، التشغيل التلقائي، والفحص الذاتي
         let y3 = y2 + h2 + 16.0;
         let h3 = 112.0;
         c.fill_round_rect(pad, y3, cw, h3, 16.0, t.surface);
         c.stroke_round_rect(pad, y3, cw, h3, 16.0, t.border, 1.0);
-        c.draw_text("أدوات سريعة وملفات التخصيص", pad + 22.0, y3 + 14.0, cw - 44.0, 22.0, 13.5, true, t.text, TextAlign::Right, true);
+        c.draw_text("أدوات سريعة والتشغيل مع ويندوز", pad + 22.0, y3 + 14.0, cw - 44.0, 22.0, 13.5, true, t.text, TextAlign::Right, true);
 
-        let bw = (cw - 68.0) / 4.0;
+        let bw = (cw - 80.0) / 5.0;
         let mut fx = pad + cw - 20.0;
         fx -= bw;
         self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Settings, "settings.json", t, UiAction::OpenSettingsFile);
@@ -1260,6 +1307,18 @@ impl UiState {
         self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::File, "notes.txt", t, UiAction::OpenNotesFile);
         fx -= bw + 10.0;
         self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Folder, "مجلد البرنامج", t, UiAction::OpenAppFolder);
+        fx -= bw + 10.0;
+        self.draw_pill(
+            c,
+            fx,
+            y3 + 52.0,
+            bw,
+            40.0,
+            if self.autostart { "✓ مع ويندوز" } else { "مع ويندوز" },
+            self.autostart,
+            t,
+            UiAction::ToggleAutostart,
+        );
         fx -= bw + 10.0;
         self.draw_primary_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Check, "فحص ذاتي", t, UiAction::RunSelftest);
     }
@@ -1294,18 +1353,18 @@ impl UiState {
                 Icon::Sparkle,
             ),
             (
-                "4) الماوس والنظام والملاحظات",
-                "• «اضغط / كليك» · «كليك يمين» · «دبل كليك» · «انزل / اطلع».\n• «علي الصوت» · «وطي الصوت» · «اكتم» · «لقطة شاشة».\n• «اقفل الشاشة» · «اقفل النافذة» (بمهلة أمان 400ms).\n• «سجل ملاحظة [كلامك]» · «تاريخ اليوم» · «الساعة كام».",
+                "4) شبكة الماوس والنظام والميديا",
+                "• «شبكة» / «grid» ← اذكر الرقم 1–9 للتقريب ثم «اضغط»!\n• «امسك كليك / سيب كليك» · «كليك يمين / دبل» · «انزل / اطلع».\n• «علي/وطي الصوت» · «التراك الجاي» · «لقطة شاشة».\n• «اقفل الشاشة / النافذة» (400ms أمان) · «مساعدة» لأوامر البرنامج.",
                 Icon::Target,
             ),
             (
-                "5) أوامر ذكية حسب البرنامج",
-                "• المتصفح: تبويب جديد · اقفل التبويب · ارجع صفحة.\n• وورد / رايتر: تخين · مائل · توسيط · عنوان رئيسي · نقاط.\n• إكسل / كالك: عدل الخلية · جمع تلقائي · تصفية.\n• VS Code / Cursor: علق السطر · نسق الكود · اذهب للتعريف.",
+                "5) أوامر ذكية (8 برامج + Talon)",
+                "• متصفح / محادثة (WhatsApp/Telegram) / ملفات / PDF.\n• وورد / إكسل / باوربوينت / VS Code + English Talon-style.\n• اختصار حر: «كنترول شيفت تي» · «control shift t».\n• سلاسل: «حدد الكل ثم انسخ ثم تاب ثم الصق».",
                 Icon::File,
             ),
             (
-                "6) الخصوصية والسرعة القصوى",
-                "• نسخة Rust الجديدة تفتح في أقل من 0.1 ثانية.\n• حجم البرنامج ~1MB فقط بدون WebView2 أو بايثون.\n• يعمل 100% دون إنترنت داخل جهازك.\n• يدعم ملفات .mumli / .talon و .list مع إعادة تحميل فورية.",
+                "6) ملفات، ترجمة، وكبسولة HUD",
+                "• اسحب أي ملف WAV/MP3/M4A/MP4 لتفريغه (بلا ffmpeg!).\n• تصدير فوري كـ TXT أو ترجمة SRT بتوقيتات دقيقة.\n• كبسولة Overlay عائمة + أيقونة Tray بـ 3 حالات.\n• انقر أي سطر في «آخر الإملاءات» للنسخ الفوري.",
                 Icon::Lock,
             ),
         ];

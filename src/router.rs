@@ -20,6 +20,7 @@ pub enum RouterSideEffect {
     StopDictation,
     ShowWindow,
     HideWindow,
+    GridUpdate(crate::mouse_grid::MouseGridState),
     Notify(String, String),
 }
 
@@ -45,6 +46,7 @@ pub struct Router {
     pub user_cmds: Vec<UserCmd>,
     pub snippets: Vec<(String, String)>,
     pub autofix: Vec<(String, String)>,
+    pub grid: crate::mouse_grid::MouseGridState,
     last_chord: Option<Vec<String>>,
     last_scroll: Option<i32>,
     pending: Option<PendingCmd>,
@@ -70,6 +72,7 @@ impl Router {
             user_cmds: user_commands::parse_user_commands(&settings.user_commands),
             snippets: storage::parse_snippets(&settings.snippets),
             autofix: storage::parse_replacements(&settings.autofix),
+            grid: crate::mouse_grid::MouseGridState::default(),
             last_chord: None,
             last_scroll: None,
             pending: None,
@@ -84,6 +87,7 @@ impl Router {
         self.last_written_len = 0;
         self.last_written_text.clear();
         self.cmd_buf.clear();
+        self.grid.close();
         self.fmt_pending = None;
         self.pending = None;
     }
@@ -259,6 +263,46 @@ impl Router {
         let hit = |phrases: &[&str]| -> bool {
             phrases.iter().any(|p| norm == *p || (allow_suffix && norm.ends_with(&format!(" {}", p))))
         };
+
+        // --- شبكة الماوس التفاعلية 3×3 (Talon Mouse Grid) ---
+        if self.grid.active {
+            if matches!(norm.as_str(), "خروج" | "اقفل الشبكه" | "اغلق الشبكه" | "الغي" | "close grid" | "hide grid" | "escape" | "esc") {
+                self.grid.close();
+                return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+            }
+            if matches!(norm.as_str(), "ارجع" | "رجوع" | "back" | "undo") {
+                if let Some((cx, cy)) = self.grid.step_back() {
+                    win32::set_cursor(cx, cy);
+                }
+                return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+            }
+            if let Some(d) = crate::mouse_grid::MouseGridState::parse_digit(&norm) {
+                if let Some((cx, cy)) = self.grid.narrow(d) {
+                    win32::set_cursor(cx, cy);
+                }
+                return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+            }
+            if hit(&["دبل كليك", "اضغط مرتين", "نقر مزدوج", "double click"]) {
+                self.grid.close();
+                win32::click(false, true);
+                return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+            }
+            if hit(&["كليك يمين", "اضغط يمين", "right click"]) {
+                self.grid.close();
+                win32::click(true, false);
+                return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+            }
+            if hit(&["اضغط", "كليك", "touch", "click"]) {
+                self.grid.close();
+                win32::click(false, false);
+                return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+            }
+        }
+        if hit(&["شبكه", "شبكه الماوس", "افتح الشبكه", "mouse grid", "grid"]) {
+            let (sw, sh) = win32::screen_size();
+            self.grid.open(sw, sh);
+            return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
+        }
 
         // --- إظهار/إخفاء نافذة مُملي ---
         if hit(&["افتح مملي", "اظهر مملي", "وريني مملي", "show mumli", "open mumli"]) {
@@ -720,6 +764,15 @@ impl Router {
         }
         if let Some(eff) = self.handle_mouse_and_system(text, false) {
             return eff;
+        }
+        if matches!(normalize(text).as_str(), "مساعده" | "الاوامر" | "help" | "show commands") {
+            let hint = user_commands::detect_profile(title)
+                .map(|p| {
+                    let top: Vec<&str> = p.cmds.iter().take(4).map(|c| c.aliases[0]).collect();
+                    format!("أوامر {}: {}", p.name, top.join(" · "))
+                })
+                .unwrap_or_else(|| "جرب: شبكة · سطر جديد · انسخ · نافذة يمين".into());
+            return Some(RouterSideEffect::Notify("مساعدة سريعة".into(), hint));
         }
         if let Some(meta) = commands::match_meta(text, "dictate") {
             let (k, v) = (meta.kind, meta.value);
