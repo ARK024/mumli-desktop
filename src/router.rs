@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::catalog::CommandOverrides;
 use crate::commands::{self, normalize};
 use crate::config::Settings;
 use crate::formatters;
@@ -10,6 +11,7 @@ use crate::grammar::{self, GrammarAction, GrammarKind};
 use crate::spacing::SmartSpacer;
 use crate::storage::{self, append_note, expand_placeholders};
 use crate::talon_rules::RuleRegistry;
+use crate::ui_hints::{self, HintClickMode, UiHintsState};
 use crate::user_commands::{self, UserCmd};
 use crate::win32;
 
@@ -22,6 +24,7 @@ pub enum RouterSideEffect {
     HideWindow,
     ReloadConfig,
     GridUpdate(crate::mouse_grid::MouseGridState),
+    HintsUpdate(UiHintsState),
     Notify(String, String),
 }
 
@@ -44,10 +47,12 @@ pub struct Router {
     pub fmt_pending: Option<(&'static str, Instant)>,
     pub notes_dir: PathBuf,
     pub rules: RuleRegistry,
+    pub overrides: CommandOverrides,
     pub user_cmds: Vec<UserCmd>,
     pub snippets: Vec<(String, String)>,
     pub autofix: Vec<(String, String)>,
     pub grid: crate::mouse_grid::MouseGridState,
+    pub hints: UiHintsState,
     last_chord: Option<Vec<String>>,
     last_scroll: Option<i32>,
     pending: Option<PendingCmd>,
@@ -57,6 +62,7 @@ impl Router {
     pub fn new(settings: &Settings, notes_dir: PathBuf) -> Self {
         let mut rules = RuleRegistry::new(notes_dir.join("commands"));
         rules.reload(true);
+        let overrides = CommandOverrides::load(&notes_dir);
         Self {
             mode: settings.mode.clone(),
             lang: settings.lang.clone(),
@@ -70,10 +76,12 @@ impl Router {
             fmt_pending: None,
             notes_dir,
             rules,
+            overrides,
             user_cmds: user_commands::parse_user_commands(&settings.user_commands),
             snippets: storage::parse_snippets(&settings.snippets),
             autofix: storage::parse_replacements(&settings.autofix),
             grid: crate::mouse_grid::MouseGridState::default(),
+            hints: UiHintsState::default(),
             last_chord: None,
             last_scroll: None,
             pending: None,
@@ -82,6 +90,7 @@ impl Router {
 
     pub fn reload_config(&mut self, settings: &Settings) {
         self.rules.reload(true);
+        self.overrides = CommandOverrides::load(&self.notes_dir);
         self.user_cmds = user_commands::parse_user_commands(&settings.user_commands);
         self.snippets = storage::parse_snippets(&settings.snippets);
         self.autofix = storage::parse_replacements(&settings.autofix);
@@ -96,6 +105,7 @@ impl Router {
         self.last_written_text.clear();
         self.cmd_buf.clear();
         self.grid.close();
+        self.hints.close();
         self.fmt_pending = None;
         self.pending = None;
     }
@@ -272,6 +282,100 @@ impl Router {
             phrases.iter().any(|p| norm == *p || (allow_suffix && norm.ends_with(&format!(" {}", p))))
         };
 
+        // --- الضغط على أي زر أو رابط في الشاشة بالأرقام أو بالاسم (UI Automation Hints) ---
+        if self.hints.active {
+            if matches!(
+                norm.as_str(),
+                "خروج" | "اخفاء" | "اقفل الارقام" | "اغلق الارقام" | "الغي" | "الغاء"
+                    | "close hints" | "hide numbers" | "hide hints" | "escape" | "esc"
+            ) {
+                self.hints.close();
+                return Some(Some(RouterSideEffect::HintsUpdate(self.hints.clone())));
+            }
+            if let Some((click_mode, num)) = ui_hints::parse_hint_command(&norm) {
+                if let Some(hint) = self.hints.find_by_num(num).cloned() {
+                    self.hints.close();
+                    let (cx, cy) = hint.center();
+                    win32::set_cursor(cx, cy);
+                    match click_mode {
+                        HintClickMode::Left => { win32::click(false, false); }
+                        HintClickMode::Right => { win32::click(true, false); }
+                        HintClickMode::Double => { win32::click(false, true); }
+                        HintClickMode::Move => {}
+                    }
+                    return Some(Some(RouterSideEffect::HintsUpdate(self.hints.clone())));
+                }
+                return Some(Some(RouterSideEffect::Notify(
+                    "الرقم غير موجود".into(),
+                    format!("اختر رقمًا بين 1 و {}", self.hints.items.len()),
+                )));
+            }
+        }
+        if hit(&[
+            "ارقام",
+            "ازرار",
+            "اظهر الازرار",
+            "اعرض الارقام",
+            "اظهر الارقام",
+            "روابط",
+            "اضغط بالرقم",
+            "show numbers",
+            "show hints",
+            "click hints",
+            "click links",
+        ]) {
+            if self.grid.active {
+                self.grid.close();
+            }
+            let hwnd = win32::get_foreground();
+            if hwnd != 0 && !win32::is_own(hwnd) {
+                let items = ui_hints::collect_hints(hwnd);
+                if items.is_empty() {
+                    return Some(Some(RouterSideEffect::Notify(
+                        "لم يُعثر على أزرار".into(),
+                        "جرّب قول «شبكة» للضغط في أي موضع بالشاشة.".into(),
+                    )));
+                }
+                self.hints.open(hwnd, items);
+                return Some(Some(RouterSideEffect::HintsUpdate(self.hints.clone())));
+            }
+            return Some(Some(RouterSideEffect::Notify(
+                "افتح برنامجًا أو متصفحًا أولًا".into(),
+                "ثم قل «ارقام» لإظهار الأزرار والروابط.".into(),
+            )));
+        }
+        if let Some((click_mode, query)) = ui_hints::parse_click_by_name(text) {
+            let hwnd = if self.hints.active && self.hints.target_hwnd != 0 {
+                self.hints.target_hwnd
+            } else {
+                win32::get_foreground()
+            };
+            let items = if self.hints.active && !self.hints.items.is_empty() {
+                self.hints.items.clone()
+            } else if hwnd != 0 && !win32::is_own(hwnd) {
+                ui_hints::collect_hints(hwnd)
+            } else {
+                Vec::new()
+            };
+            if let Some(hint) = ui_hints::find_hint_by_name(&items, &query) {
+                let (cx, cy) = hint.center();
+                self.hints.close();
+                win32::set_cursor(cx, cy);
+                match click_mode {
+                    HintClickMode::Left => { win32::click(false, false); }
+                    HintClickMode::Right => { win32::click(true, false); }
+                    HintClickMode::Double => { win32::click(false, true); }
+                    HintClickMode::Move => {}
+                }
+                return Some(Some(RouterSideEffect::HintsUpdate(self.hints.clone())));
+            } else {
+                return Some(Some(RouterSideEffect::Notify(
+                    "لم أجد زرًا بهذا الاسم".into(),
+                    format!("«{}» — قل «ارقام» لإظهار كل الأزرار.", query),
+                )));
+            }
+        }
+
         // --- شبكة الماوس التفاعلية 3×3 (Talon Mouse Grid) ---
         if self.grid.active {
             if matches!(norm.as_str(), "خروج" | "اقفل الشبكه" | "اغلق الشبكه" | "الغي" | "close grid" | "hide grid" | "escape" | "esc") {
@@ -307,6 +411,9 @@ impl Router {
             }
         }
         if hit(&["شبكه", "شبكه الماوس", "افتح الشبكه", "mouse grid", "grid"]) {
+            if self.hints.active {
+                self.hints.close();
+            }
             let (sw, sh) = win32::screen_size();
             self.grid.open(sw, sh);
             return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
@@ -626,6 +733,15 @@ impl Router {
         let combined = trim_words(&format!("{} {}", self.cmd_buf, text), 8);
         self.cmd_buf = combined.clone();
 
+        if let Some((_lbl, acts)) = self.overrides.match_override(&combined, &self.mode, title, true) {
+            self.cmd_buf.clear();
+            let nd = self.notes_dir.clone();
+            self.arm_pending("", move |_r| {
+                user_commands::execute_user_actions(&acts, None, &nd);
+                None
+            });
+            return None;
+        }
         if let Some(eff) = self.handle_mouse_and_system(&combined, true) {
             self.cmd_buf.clear();
             return eff;
@@ -661,7 +777,11 @@ impl Router {
             });
             return None;
         }
-        if let Some((_p, _lbl, acts)) = user_commands::match_app_command(&combined, title, true) {
+        let norm_comb = normalize(&combined);
+        let suppressed_comb = self.overrides.is_builtin_suppressed(&norm_comb, title);
+        if !suppressed_comb
+            && let Some((_p, _lbl, acts)) = user_commands::match_app_command(&combined, title, true)
+        {
             let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
             self.cmd_buf.clear();
             self.arm_pending("", move |r| {
@@ -670,7 +790,9 @@ impl Router {
             });
             return None;
         }
-        if let Some((_lbl, acts)) = commands::match_cmd(&combined, "command") {
+        if !suppressed_comb
+            && let Some((_lbl, acts)) = commands::match_cmd(&combined, "command")
+        {
             let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
             self.cmd_buf.clear();
             self.arm_pending("", move |r| {
@@ -684,6 +806,15 @@ impl Router {
     fn dispatch_code(&mut self, text: &str, title: &str) -> Option<RouterSideEffect> {
         self.flush_pending_as_text();
 
+        if let Some((_lbl, acts)) = self.overrides.match_override(text, &self.mode, title, false) {
+            let nd = self.notes_dir.clone();
+            self.arm_pending(text, move |r| {
+                let mut wf = |s: &str| r.write_text(s);
+                user_commands::execute_user_actions(&acts, Some(&mut wf), &nd);
+                None
+            });
+            return None;
+        }
         if let Some(meta) = commands::match_meta(text, "code") {
             let (k, v) = (meta.kind, meta.value);
             self.arm_pending(text, move |_r| meta_effect(k, v));
@@ -730,7 +861,9 @@ impl Router {
             self.write_text(&out);
             return None;
         }
-        if let Some((_lbl, acts)) = commands::match_cmd(text, "code") {
+        if !self.overrides.is_builtin_suppressed(&normalize(text), title)
+            && let Some((_lbl, acts)) = commands::match_cmd(text, "code")
+        {
             let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
             self.arm_pending(text, move |r| {
                 r.run_actions(&acts);
@@ -746,6 +879,15 @@ impl Router {
         self.flush_pending_as_text();
 
         let norm = normalize(text);
+        if let Some((_lbl, acts)) = self.overrides.match_override(text, &self.mode, title, false) {
+            let nd = self.notes_dir.clone();
+            self.arm_pending(text, move |r| {
+                let mut wf = |s: &str| r.write_text(s);
+                user_commands::execute_user_actions(&acts, Some(&mut wf), &nd);
+                None
+            });
+            return None;
+        }
         if let Some((_, snip)) = self.snippets.iter().find(|(k, _)| *k == norm) {
             let clip = if snip.contains("{clipboard}") {
                 win32::clipboard_get_text()
@@ -798,7 +940,10 @@ impl Router {
             self.arm_pending(text, move |_r| meta_effect(k, v));
             return None;
         }
-        if let Some((_lbl, acts)) = commands::match_symbol(text) {
+        let suppressed = self.overrides.is_builtin_suppressed(&norm, title);
+        if !suppressed
+            && let Some((_lbl, acts)) = commands::match_symbol(text)
+        {
             let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
             self.arm_pending(text, move |r| {
                 r.run_actions(&acts);
@@ -806,7 +951,9 @@ impl Router {
             });
             return None;
         }
-        if let Some((_p, _lbl, acts)) = user_commands::match_app_command(text, title, false) {
+        if !suppressed
+            && let Some((_p, _lbl, acts)) = user_commands::match_app_command(text, title, false)
+        {
             let acts: Vec<String> = acts.iter().map(|s| s.to_string()).collect();
             self.arm_pending(text, move |r| {
                 r.run_actions(&acts);

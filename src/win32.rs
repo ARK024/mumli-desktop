@@ -301,6 +301,14 @@ pub mod imp {
         pub fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
         fn PostQuitMessage(exit_code: i32);
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn EnableWindow(hwnd: *mut c_void, enable: i32) -> i32;
+        fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
+        fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
+        fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+        fn GetDlgItem(hwnd: *mut c_void, id: i32) -> *mut c_void;
+        fn GetWindowLongPtrW(hwnd: *mut c_void, idx: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, idx: i32, val: isize) -> isize;
         fn CreatePopupMenu() -> *mut c_void;
         fn AppendMenuW(hmenu: *mut c_void, flags: u32, id: usize, text: *const u16) -> i32;
         fn DestroyMenu(hmenu: *mut c_void) -> i32;
@@ -1053,7 +1061,8 @@ pub mod imp {
         ofn.lpstr_title = title.as_ptr();
         ofn.lpstr_def_ext = def_ext.as_ptr();
         ofn.flags = 0x0000_0002 | 0x0000_0800 | 0x0008_0000; // OVERWRITEPROMPT | PATHMUSTEXIST | EXPLORER
-        if unsafe { GetSaveFileNameW(&mut ofn) } != 0 {
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) != 0 };
+        if ok {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let path = String::from_utf16_lossy(&buf[..end]);
             if !path.is_empty() {
@@ -1061,6 +1070,343 @@ pub mod imp {
             }
         }
         None
+    }
+
+    pub enum EditDialogResult {
+        Save { aliases: String, actions: String },
+        ToggleDisable,
+        ResetDefault,
+        Cancel,
+    }
+
+    struct EditDlgState {
+        done: bool,
+        res: EditDialogResult,
+        aliases_hwnd: *mut c_void,
+        actions_hwnd: *mut c_void,
+        single_input: bool,
+    }
+
+    unsafe fn read_ctrl_text(hwnd: *mut c_void) -> String {
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let got = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1) };
+        if got > 0 {
+            String::from_utf16_lossy(&buf[..got as usize]).trim().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    unsafe extern "system" fn edit_dlg_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+    ) -> isize {
+        const GWLP_USERDATA: i32 = -21;
+        const WM_CLOSE: u32 = 0x0010;
+        const ID_SAVE: usize = 101;
+        const ID_DISABLE: usize = 102;
+        const ID_RESET: usize = 103;
+        const ID_CANCEL: usize = 104;
+
+        unsafe {
+            if msg == WM_COMMAND {
+                let id = wp & 0xFFFF;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditDlgState;
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    match id {
+                        ID_SAVE => {
+                            let aliases = read_ctrl_text(st.aliases_hwnd);
+                            let actions = if st.single_input {
+                                String::new()
+                            } else {
+                                read_ctrl_text(st.actions_hwnd)
+                            };
+                            st.res = EditDialogResult::Save { aliases, actions };
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        ID_DISABLE => {
+                            st.res = EditDialogResult::ToggleDisable;
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        ID_RESET => {
+                            st.res = EditDialogResult::ResetDefault;
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        ID_CANCEL => {
+                            st.res = EditDialogResult::Cancel;
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if msg == WM_CLOSE {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditDlgState;
+                if !ptr.is_null() {
+                    (*ptr).done = true;
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+
+    pub fn edit_command_dialog(
+        title: &str,
+        initial_aliases: &str,
+        initial_actions: &str,
+        is_disabled: bool,
+        can_reset: bool,
+    ) -> EditDialogResult {
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_SYSMENU: u32 = 0x0008_0000;
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        const WS_BORDER: u32 = 0x0080_0000;
+        const WS_TABSTOP: u32 = 0x0001_0000;
+        const ES_AUTOHSCROLL: u32 = 0x0080;
+        const WS_EX_RTLREADING: u32 = 0x0000_2000;
+        const WS_EX_LAYOUTRTL: u32 = 0x0040_0000;
+        const GWLP_USERDATA: i32 = -21;
+
+        let cls_name = to_wide("MumliCmdEditDlg");
+        let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: Some(edit_dlg_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: std::ptr::null_mut(),
+            hbr_background: 6 as *mut c_void, // COLOR_WINDOW + 1
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: cls_name.as_ptr(),
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+            let w = 520;
+            let h = 250;
+            let hwnd = CreateWindowExW(
+                0x0000_0008, // WS_EX_TOPMOST
+                cls_name.as_ptr(),
+                to_wide(title).as_ptr(),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                260,
+                180,
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return EditDialogResult::Cancel;
+            }
+            let st_cls = to_wide("STATIC");
+            let ed_cls = to_wide("EDIT");
+            let bt_cls = to_wide("BUTTON");
+
+            CreateWindowExW(
+                WS_EX_RTLREADING,
+                st_cls.as_ptr(),
+                to_wide("العبارات الصوتية (مفصولة بفاصلة ، أو ,):").as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                20, 14, 464, 22, hwnd, std::ptr::null_mut(), hinst, std::ptr::null_mut(),
+            );
+            let aliases_hwnd = CreateWindowExW(
+                WS_EX_LAYOUTRTL,
+                ed_cls.as_ptr(),
+                to_wide(initial_aliases).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                20, 40, 464, 28, hwnd, 11 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            CreateWindowExW(
+                WS_EX_RTLREADING,
+                st_cls.as_ptr(),
+                to_wide("الإجراء / الاختصار (مثال: @ctrl+c | url:https://... | نص عادي):").as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                20, 82, 464, 22, hwnd, std::ptr::null_mut(), hinst, std::ptr::null_mut(),
+            );
+            let actions_hwnd = CreateWindowExW(
+                0,
+                ed_cls.as_ptr(),
+                to_wide(initial_actions).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                20, 108, 464, 28, hwnd, 12 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+
+            CreateWindowExW(
+                0, bt_cls.as_ptr(), to_wide("حفظ").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 1, // BS_DEFPUSHBUTTON
+                384, 158, 100, 34, hwnd, 101 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            CreateWindowExW(
+                0, bt_cls.as_ptr(),
+                to_wide(if is_disabled { "تفعيل الأمر" } else { "تعطيل الأمر" }).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                268, 158, 108, 34, hwnd, 102 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            let reset_btn = CreateWindowExW(
+                0, bt_cls.as_ptr(), to_wide("استعادة الافتراضي").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                132, 158, 128, 34, hwnd, 103 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            if !can_reset && !reset_btn.is_null() {
+                EnableWindow(reset_btn, 0);
+            }
+            CreateWindowExW(
+                0, bt_cls.as_ptr(), to_wide("إلغاء").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                20, 158, 104, 34, hwnd, 104 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+
+            let mut state = Box::new(EditDlgState {
+                done: false,
+                res: EditDialogResult::Cancel,
+                aliases_hwnd,
+                actions_hwnd,
+                single_input: false,
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut EditDlgState) as isize);
+            SetFocus(aliases_hwnd);
+
+            let mut msg: Msg = zeroed();
+            while !state.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == 0x0100 && msg.w_param == 0x0D {
+                    // Enter = حفظ
+                    PostMessageW(hwnd, WM_COMMAND, 101, 0);
+                    continue;
+                }
+                if msg.message == 0x0100 && msg.w_param == 0x1B {
+                    // Esc = إلغاء
+                    PostMessageW(hwnd, WM_COMMAND, 104, 0);
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = (GetParent, GetDlgItem, SetWindowTextW);
+            state.res
+        }
+    }
+
+    pub fn prompt_text_dialog(title: &str, prompt: &str, initial: &str) -> Option<String> {
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_SYSMENU: u32 = 0x0008_0000;
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        const WS_BORDER: u32 = 0x0080_0000;
+        const WS_TABSTOP: u32 = 0x0001_0000;
+        const ES_AUTOHSCROLL: u32 = 0x0080;
+        const WS_EX_RTLREADING: u32 = 0x0000_2000;
+        const WS_EX_LAYOUTRTL: u32 = 0x0040_0000;
+        const GWLP_USERDATA: i32 = -21;
+
+        let cls_name = to_wide("MumliCmdEditDlg");
+        let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: Some(edit_dlg_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: std::ptr::null_mut(),
+            hbr_background: 6 as *mut c_void,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: cls_name.as_ptr(),
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0x0000_0008,
+                cls_name.as_ptr(),
+                to_wide(title).as_ptr(),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                300, 210, 420, 165,
+                std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return None;
+            }
+            let st_cls = to_wide("STATIC");
+            let ed_cls = to_wide("EDIT");
+            let bt_cls = to_wide("BUTTON");
+            CreateWindowExW(
+                WS_EX_RTLREADING, st_cls.as_ptr(), to_wide(prompt).as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                18, 12, 368, 22, hwnd, std::ptr::null_mut(), hinst, std::ptr::null_mut(),
+            );
+            let ed = CreateWindowExW(
+                WS_EX_LAYOUTRTL, ed_cls.as_ptr(), to_wide(initial).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                18, 38, 368, 28, hwnd, 11 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            CreateWindowExW(
+                0, bt_cls.as_ptr(), to_wide("بحث").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | 1,
+                286, 80, 100, 32, hwnd, 101 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            CreateWindowExW(
+                0, bt_cls.as_ptr(), to_wide("مسح").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                174, 80, 100, 32, hwnd, 103 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            CreateWindowExW(
+                0, bt_cls.as_ptr(), to_wide("إلغاء").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                18, 80, 100, 32, hwnd, 104 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            let mut state = Box::new(EditDlgState {
+                done: false,
+                res: EditDialogResult::Cancel,
+                aliases_hwnd: ed,
+                actions_hwnd: std::ptr::null_mut(),
+                single_input: true,
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut EditDlgState) as isize);
+            SetFocus(ed);
+            let mut msg: Msg = zeroed();
+            while !state.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == 0x0100 && msg.w_param == 0x0D {
+                    PostMessageW(hwnd, WM_COMMAND, 101, 0);
+                    continue;
+                }
+                if msg.message == 0x0100 && msg.w_param == 0x1B {
+                    PostMessageW(hwnd, WM_COMMAND, 104, 0);
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            match state.res {
+                EditDialogResult::Save { aliases, .. } => Some(aliases),
+                EditDialogResult::ResetDefault => Some(String::new()),
+                _ => None,
+            }
+        }
     }
 
     pub fn process_ram_mb() -> u32 {
@@ -1878,4 +2224,25 @@ pub fn mic_device_count() -> u32 {
 #[cfg(not(windows))]
 pub fn list_mic_devices() -> Vec<String> {
     Vec::new()
+}
+#[cfg(not(windows))]
+pub enum EditDialogResult {
+    Save { aliases: String, actions: String },
+    ToggleDisable,
+    ResetDefault,
+    Cancel,
+}
+#[cfg(not(windows))]
+pub fn edit_command_dialog(
+    _title: &str,
+    _initial_aliases: &str,
+    _initial_actions: &str,
+    _is_disabled: bool,
+    _can_reset: bool,
+) -> EditDialogResult {
+    EditDialogResult::Cancel
+}
+#[cfg(not(windows))]
+pub fn prompt_text_dialog(_title: &str, _prompt: &str, _initial: &str) -> Option<String> {
+    None
 }

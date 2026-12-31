@@ -323,7 +323,56 @@ pub mod imp {
             }
         }
     }
+    pub fn render_hints_to_png(state: &UiState, out_path: &Path) -> Result<(), String> {
+        let w = 960.0;
+        let h = 540.0;
+        let c_out = CString::new(out_path.to_string_lossy().as_bytes())
+            .map_err(|_| "مسار صورة غير صالح".to_string())?;
+        unsafe {
+            let surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w as c_int, h as c_int);
+            if surf.is_null() {
+                return Err("فشل إنشاء سطح Cairo".into());
+            }
+            let cr = cairo_create(surf);
+            let mut canvas = CairoCanvas { cr };
+            // خلفية محاكاة لنافذة متصفح داكنة لإظهار شارات الأرقام بوضوح في اللقطة
+            use crate::ui::Canvas;
+            canvas.fill_rect(0.0, 0.0, w, h, Color::rgb(22, 27, 36));
+            canvas.fill_rect(0.0, 0.0, w, 62.0, Color::rgb(30, 36, 48));
+            for it in &state.hints.items {
+                canvas.fill_round_rect(
+                    it.x as f64,
+                    it.y as f64,
+                    it.w as f64,
+                    it.h as f64,
+                    6.0,
+                    Color::rgb(39, 48, 66),
+                );
+                canvas.draw_text(
+                    &it.name,
+                    it.x as f64 + 8.0,
+                    it.y as f64,
+                    (it.w as f64 - 16.0).max(20.0),
+                    it.h as f64,
+                    12.0,
+                    false,
+                    Color::rgb(226, 232, 240),
+                    TextAlign::Center,
+                    it.name.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch)),
+                );
+            }
+            state.render_ui_hints(&mut canvas, w, h);
+            let rc = cairo_surface_write_to_png(surf, c_out.as_ptr());
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            if rc != 0 {
+                Err(format!("فشل حفظ PNG (رمز {})", rc))
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
-pub use imp::{render_grid_to_png, render_overlay_to_png, render_to_png};
+pub use imp::{render_grid_to_png, render_hints_to_png, render_overlay_to_png, render_to_png};

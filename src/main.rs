@@ -7,8 +7,10 @@
 
 mod asr;
 mod audio;
+mod catalog;
 mod commands;
 mod config;
+mod dsp;
 mod formatters;
 mod grammar;
 mod json;
@@ -19,6 +21,7 @@ mod spacing;
 mod storage;
 mod talon_rules;
 mod ui;
+mod ui_hints;
 mod user_commands;
 mod win32;
 
@@ -45,6 +48,7 @@ struct Args {
     batch: Option<PathBuf>,
     selftest: bool,
     check_mic: bool,
+    denoise: bool,
     screenshot_ui: Option<PathBuf>,
     lang: String,
     format: String,
@@ -60,6 +64,7 @@ fn parse_args() -> Args {
         batch: None,
         selftest: false,
         check_mic: false,
+        denoise: false,
         screenshot_ui: None,
         lang: "ar".into(),
         format: "txt".into(),
@@ -116,6 +121,10 @@ fn parse_args() -> Args {
                 args.check_mic = true;
                 i += 1;
             }
+            "--denoise" => {
+                args.denoise = true;
+                i += 1;
+            }
             "--version" | "-V" => {
                 println!("mumli {}", VERSION);
                 std::process::exit(0);
@@ -125,8 +134,8 @@ fn parse_args() -> Args {
                     "مُملي للكمبيوتر (Rust) v{}\n\
                      الاستخدام:\n\
                        mumli                                        تشغيل أيقونة شريط المهام والإملاء المباشر\n\
-                       mumli --transcribe FILE [--format txt|srt|vtt] [--out FILE]  تفريغ ملف بدون واجهة\n\
-                       mumli --batch DIR [--format txt|srt|vtt]     تفريغ كل ملفات الصوت/الفيديو في مجلد\n\
+                       mumli --transcribe FILE [--format txt|srt|vtt] [--denoise] [--out FILE]  تفريغ ملف بدون واجهة\n\
+                       mumli --batch DIR [--format txt|srt|vtt] [--denoise]  تفريغ كل ملفات الصوت/الفيديو في مجلد\n\
                        mumli --selftest                             فحص ذاتي للمحرّك والأوامر\n\
                        mumli --check-mic                            فحص الميكروفونات ومستوى الصوت\n\
                        mumli --version                              عرض رقم الإصدار",
@@ -197,6 +206,9 @@ fn run_cli(args: &Args, file: &Path) -> i32 {
     if let Some(max_s) = args.max_seconds {
         let limit = (max_s.max(0.1) * SAMPLE_RATE as f64) as usize;
         pcm.truncate(limit);
+    }
+    if args.denoise {
+        dsp::denoise_buffer(&mut pcm, SAMPLE_RATE);
     }
     let dur = pcm.len() as f64 / SAMPLE_RATE as f64;
     println!("صوت: {:.1} ثانية | فك الترميز {:.2}s", dur, t0.elapsed().as_secs_f64());
@@ -506,12 +518,29 @@ fn apply_router_effect(
         RouterSideEffect::ReloadConfig => {
             *settings = Settings::load();
             router.reload_config(settings);
+            let cat = catalog::build_catalog(&router.overrides, &router.user_cmds);
+            ui::win_gdiplus::update_state(|u| u.guide_items = cat);
             tray.set_start_minimized(settings.start_minimized);
             tray.notify("مُملي", "✓ أُعيد تحميل الأوامر والإعدادات");
         }
         RouterSideEffect::GridUpdate(gs) => {
             let show = gs.active;
-            ui::win_gdiplus::update_state(|u| u.grid = gs);
+            ui::win_gdiplus::update_state(|u| {
+                if show {
+                    u.hints.close();
+                }
+                u.grid = gs;
+            });
+            ui::win_gdiplus::set_grid_visible(show);
+        }
+        RouterSideEffect::HintsUpdate(hs) => {
+            let show = hs.active;
+            ui::win_gdiplus::update_state(|u| {
+                if show {
+                    u.grid.close();
+                }
+                u.hints = hs;
+            });
             ui::win_gdiplus::set_grid_visible(show);
         }
         RouterSideEffect::Notify(t, m) => {
@@ -592,6 +621,9 @@ fn run_windows_tray(args: Args) -> i32 {
     initial_ui.mics = win32::list_mic_devices();
     initial_ui.autostart = win32::is_autostart_enabled();
     initial_ui.history = storage::load_history(&ddir);
+    let init_ov = catalog::CommandOverrides::load(&ddir);
+    let init_ucmds = user_commands::parse_user_commands(&settings.user_commands);
+    initial_ui.guide_items = catalog::build_catalog(&init_ov, &init_ucmds);
     let start_min = settings.start_minimized;
     std::thread::Builder::new()
         .name("mumli-gui".into())
@@ -1083,6 +1115,16 @@ fn run_windows_tray(args: Args) -> i32 {
                     };
                     refresh_ui_settings(&settings, Some(msg));
                 }
+                ui::UiAction::ToggleNoiseSuppress => {
+                    settings.noise_suppress = !settings.noise_suppress;
+                    settings.save_patch();
+                    let msg = if settings.noise_suppress {
+                        "✓ تم تفعيل إلغاء الضوضاء بالزمن الحقيقي"
+                    } else {
+                        "تم إيقاف إلغاء الضوضاء"
+                    };
+                    refresh_ui_settings(&settings, Some(msg));
+                }
                 ui::UiAction::ToggleAutoCopyFile => {
                     settings.auto_copy_file = !settings.auto_copy_file;
                     settings.save_patch();
@@ -1172,6 +1214,143 @@ fn run_windows_tray(args: Args) -> i32 {
                     ui::win_gdiplus::update_state(|u| {
                         u.file_scroll = (u.file_scroll + delta).max(0);
                     });
+                }
+                ui::UiAction::ScrollGuide(delta) => {
+                    ui::win_gdiplus::update_state(|u| {
+                        u.guide_scroll = (u.guide_scroll + delta).max(0);
+                    });
+                }
+                ui::UiAction::SetGuideCategory(cat) => {
+                    ui::win_gdiplus::update_state(|u| {
+                        u.guide_category = cat;
+                        u.guide_scroll = 0;
+                    });
+                }
+                ui::UiAction::PromptGuideSearch => {
+                    let mut cur = String::new();
+                    ui::win_gdiplus::update_state(|u| cur = u.guide_query.clone());
+                    if let Some(q) = win32::prompt_text_dialog(
+                        "بحث في دليل الأوامر",
+                        "اكتب كلمة للبحث في اسم الأمر أو عبارته أو اختصاره:",
+                        &cur,
+                    ) {
+                        ui::win_gdiplus::update_state(|u| {
+                            u.guide_query = q;
+                            u.guide_scroll = 0;
+                        });
+                    }
+                }
+                ui::UiAction::ClearGuideSearch => {
+                    ui::win_gdiplus::update_state(|u| {
+                        u.guide_query.clear();
+                        u.guide_scroll = 0;
+                    });
+                }
+                ui::UiAction::AddCustomCommand => {
+                    match win32::edit_command_dialog(
+                        "إضافة أمر صوتي جديد",
+                        "",
+                        "@ctrl+c",
+                        false,
+                        false,
+                    ) {
+                        win32::EditDialogResult::Save { aliases, actions } => {
+                            let al = catalog::parse_alias_list(&aliases);
+                            let ac = catalog::parse_action_list(&actions);
+                            if !al.is_empty() && !ac.is_empty() {
+                                let id = format!("custom:{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+                                router.overrides.upsert(catalog::CommandOverride {
+                                    id,
+                                    label: Some(al[0].clone()),
+                                    aliases: al,
+                                    actions: ac,
+                                    disabled: false,
+                                });
+                                let _ = router.overrides.save(&ddir);
+                                let cat = catalog::build_catalog(&router.overrides, &router.user_cmds);
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.guide_items = cat;
+                                    u.guide_category = "مخصّصة";
+                                    u.guide_scroll = 0;
+                                    u.toast = Some("✓ أُضيف الأمر الصوتي الجديد وفُعّل فورًا".into());
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ui::UiAction::EditCommandIndex(idx) => {
+                    let item_opt = {
+                        let mut got = None;
+                        ui::win_gdiplus::update_state(|u| {
+                            got = u.guide_items.get(idx).cloned();
+                        });
+                        got
+                    };
+                    if let Some(it) = item_opt {
+                        let init_al = it.aliases.join("، ");
+                        let init_ac = it.actions.join(" | ");
+                        let can_reset = it.overridden;
+                        let title = format!("تعديل أمر: {}", it.label);
+                        match win32::edit_command_dialog(
+                            &title,
+                            &init_al,
+                            &init_ac,
+                            it.disabled,
+                            can_reset,
+                        ) {
+                            win32::EditDialogResult::Save { aliases, actions } => {
+                                let al = catalog::parse_alias_list(&aliases);
+                                let ac = catalog::parse_action_list(&actions);
+                                if !al.is_empty() && !ac.is_empty() {
+                                    router.overrides.upsert(catalog::CommandOverride {
+                                        id: it.id.clone(),
+                                        label: Some(it.label.clone()),
+                                        aliases: al,
+                                        actions: ac,
+                                        disabled: false,
+                                    });
+                                    let _ = router.overrides.save(&ddir);
+                                    let cat = catalog::build_catalog(&router.overrides, &router.user_cmds);
+                                    ui::win_gdiplus::update_state(|u| {
+                                        u.guide_items = cat;
+                                        u.toast = Some("✓ حُفظ تعديل الأمر وفُعّل فورًا".into());
+                                    });
+                                }
+                            }
+                            win32::EditDialogResult::ToggleDisable => {
+                                let new_dis = !it.disabled;
+                                router.overrides.upsert(catalog::CommandOverride {
+                                    id: it.id.clone(),
+                                    label: Some(it.label.clone()),
+                                    aliases: it.aliases.clone(),
+                                    actions: it.actions.clone(),
+                                    disabled: new_dis,
+                                });
+                                let _ = router.overrides.save(&ddir);
+                                let cat = catalog::build_catalog(&router.overrides, &router.user_cmds);
+                                let msg = if new_dis {
+                                    "تم تعطيل الأمر"
+                                } else {
+                                    "✓ تم تفعيل الأمر"
+                                };
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.guide_items = cat;
+                                    u.toast = Some(msg.into());
+                                });
+                            }
+                            win32::EditDialogResult::ResetDefault => {
+                                router.overrides.remove(&it.id);
+                                let _ = router.overrides.save(&ddir);
+                                let cat = catalog::build_catalog(&router.overrides, &router.user_cmds);
+                                ui::win_gdiplus::update_state(|u| {
+                                    u.guide_items = cat;
+                                    u.toast = Some("✓ تمت استعادة الأمر للوضع الافتراضي".into());
+                                });
+                            }
+                            win32::EditDialogResult::Cancel => {}
+                        }
+                    }
                 }
                 ui::UiAction::PickFile => {
                     storage::log_line("[file] تم الضغط على اختيار ملف");
@@ -1341,6 +1520,7 @@ fn run_windows_tray(args: Args) -> i32 {
             let speed = settings.speed.clone();
             let hw = settings.hotwords.clone();
             let auto_copy_file = settings.auto_copy_file;
+            let denoise_file = settings.noise_suppress;
             let reused_eng = if active_mic.is_none() {
                 engines.get(&lang).cloned()
             } else {
@@ -1367,7 +1547,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         }
                     };
                     let t_dec = Instant::now();
-                    let pcm = match audio::load_audio(&path_bg) {
+                    let mut pcm = match audio::load_audio(&path_bg) {
                         Ok(p) => {
                             storage::log_line(&format!(
                                 "[file] فك الترميز نجح #{}: {:.1}s صوت ({} عيّنة) في {:.2}s",
@@ -1383,6 +1563,9 @@ fn run_windows_tray(args: Args) -> i32 {
                             return;
                         }
                     };
+                    if denoise_file {
+                        dsp::denoise_buffer(&mut pcm, SAMPLE_RATE);
+                    }
                     if is_stale() {
                         return;
                     }
@@ -1573,8 +1756,12 @@ fn run_windows_tray(args: Args) -> i32 {
                         let mut logged_ev = false;
                         let mut heard_any_audio = false;
                         let mut cancelled_live = false;
+                        let mut noise_sup = dsp::NoiseSuppressor::new(SAMPLE_RATE);
                         while active_mic.is_some() {
-                            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
+                            if let Ok(mut chunk) = rx.recv_timeout(Duration::from_millis(40)) {
+                                if settings.noise_suppress {
+                                    noise_sup.process(&mut chunk);
+                                }
                                 let lvl = calc_rms_level(&chunk);
                                 let peak = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
                                 if peak > 0.008 {
@@ -1900,6 +2087,23 @@ fn run_screenshots(out_dir: &Path) -> i32 {
         return 1;
     }
     println!("SAVED {}", gr_p.display());
+
+    // لقطة شارات أرقام الأزرار والروابط فوق متصفح/برنامج (UI Hints)
+    st.grid.close();
+    st.hints.open(1, vec![
+        ui_hints::UiHint { num: 1, name: "تبويب جديد".into(), x: 760, y: 16, w: 120, h: 32, kind: "tab" },
+        ui_hints::UiHint { num: 2, name: "بحث".into(), x: 220, y: 14, w: 460, h: 34, kind: "edit" },
+        ui_hints::UiHint { num: 3, name: "رجوع".into(), x: 896, y: 16, w: 48, h: 32, kind: "btn" },
+        ui_hints::UiHint { num: 4, name: "تسجيل الدخول".into(), x: 40, y: 120, w: 150, h: 40, kind: "btn" },
+        ui_hints::UiHint { num: 5, name: "المقالات التقنية".into(), x: 580, y: 160, w: 220, h: 36, kind: "link" },
+        ui_hints::UiHint { num: 6, name: "إرسال".into(), x: 340, y: 260, w: 120, h: 40, kind: "btn" },
+    ]);
+    let hi_p = out_dir.join("after_hints.png");
+    if let Err(e) = ui::cairo_backend::render_hints_to_png(&st, &hi_p) {
+        eprintln!("❌ after_hints.png: {}", e);
+        return 1;
+    }
+    println!("SAVED {}", hi_p.display());
     0
 }
 

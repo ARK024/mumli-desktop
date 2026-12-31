@@ -573,6 +573,7 @@ pub mod imp {
                 let act = match tab {
                     Some(crate::ui::Tab::File) => Some(UiAction::ScrollFile(steps)),
                     Some(crate::ui::Tab::Live) => Some(UiAction::ScrollLive(steps)),
+                    Some(crate::ui::Tab::Guide) => Some(UiAction::ScrollGuide(steps)),
                     _ => None,
                 };
                 if let Some(a) = act
@@ -691,7 +692,11 @@ pub mod imp {
                     if let Some(m) = UI_STATE.get()
                         && let Ok(st) = m.lock()
                     {
-                        st.render_mouse_grid(&mut canvas, w as f64, h as f64);
+                        if st.hints.active {
+                            st.render_ui_hints(&mut canvas, w as f64, h as f64);
+                        } else {
+                            st.render_mouse_grid(&mut canvas, w as f64, h as f64);
+                        }
                     }
                     GdipDeleteGraphics(g);
                     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, 0x00CC_0020);

@@ -41,6 +41,7 @@ pub enum UiAction {
     CycleMic,
     ToggleBeep,
     TogglePtt,
+    ToggleNoiseSuppress,
     ToggleAutoCopyFile,
     ToggleStartMinimized,
     ToggleAutostart,
@@ -54,6 +55,12 @@ pub enum UiAction {
     SaveFileVtt,
     ScrollLive(i32),
     ScrollFile(i32),
+    ScrollGuide(i32),
+    SetGuideCategory(&'static str),
+    PromptGuideSearch,
+    ClearGuideSearch,
+    AddCustomCommand,
+    EditCommandIndex(usize),
     ReformatFile,
     OpenSettingsFile,
     OpenCommandsFile,
@@ -272,6 +279,11 @@ pub struct UiState {
     pub autostart: bool,
     pub overlay_flash: String,
     pub grid: crate::mouse_grid::MouseGridState,
+    pub hints: crate::ui_hints::UiHintsState,
+    pub guide_category: &'static str,
+    pub guide_query: String,
+    pub guide_scroll: i32,
+    pub guide_items: Vec<crate::catalog::CatalogItem>,
     pub history: Vec<(String, String)>,
     pub hover: Option<(f64, f64)>,
     pub toast: Option<String>,
@@ -312,6 +324,11 @@ impl UiState {
             autostart: false,
             overlay_flash: String::new(),
             grid: crate::mouse_grid::MouseGridState::default(),
+            hints: crate::ui_hints::UiHintsState::default(),
+            guide_category: "الكل",
+            guide_query: String::new(),
+            guide_scroll: 0,
+            guide_items: crate::catalog::build_catalog(&crate::catalog::CommandOverrides::default(), &[]),
             history: Vec::new(),
             hover: None,
             toast: None,
@@ -348,6 +365,68 @@ impl UiState {
     }
 
     /// رسم شبكة الماوس التفاعلية 3×3 (Talon-style Mouse Grid) — شفافة ولا تسرق التركيز
+    /// طبقة شارات الأرقام فوق أزرار وروابط الشاشة (تُضغط بالصوت — مثل Voice Access و Talon).
+    pub fn render_ui_hints(&self, c: &mut dyn Canvas, width: f64, height: f64) {
+        if !self.hints.active {
+            return;
+        }
+        // شريط تعليمات سفلي أنيق لا يحجب شريط أدوات المتصفح أو التبويبات العلوية!
+        let bw = 600.0_f64.min(width - 40.0);
+        let bx = (width - bw) / 2.0;
+        let by = (height - 52.0).max(8.0);
+        c.fill_round_rect(bx, by, bw, 36.0, 18.0, Color::rgba(11, 14, 20, 0.92));
+        c.stroke_round_rect(bx, by, bw, 36.0, 18.0, Color::rgb(245, 158, 11), 1.6);
+        let msg = format!(
+            "{} زر ظاهر · قل الرقم (مثل «5» أو «يمين 5») أو «اضغط على <اسم>» · «خروج» للإخفاء",
+            self.hints.items.len()
+        );
+        c.draw_text(
+            &msg,
+            bx + 14.0,
+            by,
+            bw - 28.0,
+            36.0,
+            12.0,
+            true,
+            Color::rgb(255, 255, 255),
+            TextAlign::Center,
+            true,
+        );
+
+        for it in &self.hints.items {
+            let x = it.x as f64;
+            let y = it.y as f64;
+            let w = it.w as f64;
+            let h = it.h as f64;
+            let badge_col = match it.kind {
+                "link" => Color::rgb(14, 165, 233),
+                "edit" => Color::rgb(16, 185, 129),
+                _ => Color::rgb(245, 158, 11),
+            };
+            c.stroke_round_rect(x, y, w.max(16.0), h.max(16.0), 4.0, badge_col, 1.5);
+            let num_s = it.num.to_string();
+            let pill_w = if it.num >= 10 { 26.0 } else { 20.0 };
+            let pill_h = 18.0;
+            // وضع الشارة فوق الحافة العلوية اليسرى حتى لا تحجب نص الزر الصغير
+            let px = (x - 6.0).max(2.0);
+            let py = (y - 10.0).max(2.0);
+            c.fill_round_rect(px, py, pill_w, pill_h, 6.0, Color::rgba(11, 14, 20, 0.96));
+            c.stroke_round_rect(px, py, pill_w, pill_h, 6.0, badge_col, 1.5);
+            c.draw_text(
+                &num_s,
+                px,
+                py,
+                pill_w,
+                pill_h,
+                10.8,
+                true,
+                Color::rgb(255, 255, 255),
+                TextAlign::Center,
+                false,
+            );
+        }
+    }
+
     pub fn render_mouse_grid(&self, c: &mut dyn Canvas, width: f64, height: f64) {
         c.fill_rect(0.0, 0.0, width, height, Color::rgba(11, 14, 20, 0.45));
         let r = self.grid.rect;
@@ -1346,25 +1425,36 @@ impl UiState {
         ry += 44.0;
         c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
 
-        // سلوك التطبيق
+        // سلوك التطبيق (4 أزرار متناسقة: إلغاء الضوضاء · النغمة · نسخ تلقائي · بدء مخفيًا)
         ry += 5.0;
-        self.draw_set_row_label(c, pad, ry, cw, "سلوك التطبيق", t);
+        self.draw_set_row_label(c, pad, ry, cw, "سلوك التطبيق والصوت", t);
         self.draw_pill(
             c,
             pad + 20.0,
             ry + 5.0,
-            116.0,
+            128.0,
             32.0,
-            if self.settings.beep { "✓ النغمة مفعّلة" } else { "النغمة معطّلة" },
+            if self.settings.noise_suppress { "✓ إلغاء الضوضاء" } else { "إلغاء الضوضاء" },
+            self.settings.noise_suppress,
+            t,
+            UiAction::ToggleNoiseSuppress,
+        );
+        self.draw_pill(
+            c,
+            pad + 154.0,
+            ry + 5.0,
+            106.0,
+            32.0,
+            if self.settings.beep { "✓ النغمة" } else { "النغمة" },
             self.settings.beep,
             t,
             UiAction::ToggleBeep,
         );
         self.draw_pill(
             c,
-            pad + 144.0,
+            pad + 266.0,
             ry + 5.0,
-            148.0,
+            142.0,
             32.0,
             if self.settings.auto_copy_file { "✓ نسخ تلقائي للملف" } else { "نسخ تلقائي للملف" },
             self.settings.auto_copy_file,
@@ -1373,9 +1463,9 @@ impl UiState {
         );
         self.draw_pill(
             c,
-            pad + 300.0,
+            pad + 414.0,
             ry + 5.0,
-            112.0,
+            108.0,
             32.0,
             if self.settings.start_minimized { "✓ بدء مخفيًا" } else { "بدء مخفيًا" },
             self.settings.start_minimized,
@@ -1447,64 +1537,148 @@ impl UiState {
         self.draw_primary_btn(c, fx, y3 + 48.0, bw, 38.0, Icon::Check, "فحص ذاتي", t, UiAction::RunSelftest);
     }
 
-    fn draw_guide_tab(&mut self, c: &mut dyn Canvas, _x: f64, _y: f64, w: f64, _h: f64, t: Theme) {
-        self.draw_header(
-            c,
-            w,
-            "دليل الاستخدام والأوامر",
-            "كل ما تحتاجه للاستفادة القصوى من مُملي بالعربية والإنجليزية",
-            t,
+    fn draw_guide_tab(&mut self, c: &mut dyn Canvas, _x: f64, _y: f64, w: f64, h: f64, t: Theme) {
+        let filtered: Vec<crate::catalog::CatalogItem> = crate::catalog::filter_catalog(
+            &self.guide_items,
+            self.guide_category,
+            &self.guide_query,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        let total = filtered.len();
+        let subtitle = format!(
+            "{} أمر متاح (مرّر بعجلة الماوس) — اضغط «تعديل» لتغيير عبارة أو اختصار أي أمر",
+            total
         );
-        let pad = 28.0;
+        self.draw_header(c, w, "دليل كل الأوامر (قابل للتعديل)", &subtitle, t);
+
+        let pad = 24.0;
         let cw = w - pad * 2.0;
-        let col_gap = 14.0;
-        let col_w = (cw - col_gap) / 2.0;
 
-        let cards = [
-            (
-                "1) البداية السريعة",
-                "• افتح أي تطبيق (وورد، واتساب، مفكرة، كود).\n• اضغط زر المايك هنا أو الاختصار Ctrl+Alt+M.\n• تكلّم بطبيعتك — الكلام يتكتب فورًا مكان المؤشر.\n• لإغلاق البرنامج نهائيًا: كليك يمين على أيقونة الساعة ← خروج.",
-                Icon::Mic,
-            ),
-            (
-                "2) الأوضاع الثلاثة (بدّل بالصوت)",
-                "• «إملاء»: يكتب كلامك نصًا وينفّذ الرموز والتعديل.\n• «أوامر»: ينفّذ أوامر عربية فقط دون كتابة.\n• «كود»: إنجليزي + snake/camel + أوامر المحرر.\n• «إنجليزي» / «عربي» للتبديل اللحظي.",
-                Icon::Keyboard,
-            ),
-            (
-                "3) القواعد والأرقام والتهجئة",
-                "• «امسح 3 كلمات» · «تراجع مرتين» · «انزل 5 سطور».\n• «تبويب رقم 4» · «كرّر 3 مرات» · «امسح آخر جملة».\n• سلاسل: «امسح كلمتين ثم سطر جديد» · «انسخ ثم الصق».\n• تهجئة: «حرف باء» · «حرف ميم» · «letter alpha».",
-                Icon::Sparkle,
-            ),
-            (
-                "4) شبكة الماوس والنظام والميديا",
-                "• «شبكة» / «grid» ← اذكر الرقم 1–9 للتقريب ثم «اضغط»!\n• «امسك كليك / سيب كليك» · «كليك يمين / دبل» · «انزل / اطلع».\n• «علي/وطي الصوت» · «التراك الجاي» · «لقطة شاشة».\n• «اقفل الشاشة / النافذة» (400ms أمان) · «مساعدة» لأوامر البرنامج.",
-                Icon::Target,
-            ),
-            (
-                "5) أوامر ذكية (8 برامج + Talon)",
-                "• متصفح / محادثة (WhatsApp/Telegram) / ملفات / PDF.\n• وورد / إكسل / باوربوينت / VS Code + English Talon-style.\n• اختصار حر: «كنترول شيفت تي» · «control shift t».\n• سلاسل: «حدد الكل ثم انسخ ثم تاب ثم الصق».",
-                Icon::File,
-            ),
-            (
-                "6) ملفات، ترجمة، وكبسولة HUD",
-                "• اسحب أي ملف WAV/MP3/M4A/MP4 لتفريغه (بلا ffmpeg!).\n• تصدير فوري كـ TXT أو ترجمة SRT بتوقيتات دقيقة.\n• كبسولة Overlay عائمة + أيقونة Tray بـ 3 حالات.\n• انقر أي سطر في «آخر الإملاءات» للنسخ الفوري.",
-                Icon::Lock,
-            ),
-        ];
-
-        for (idx, (title, body, ic)) in cards.iter().enumerate() {
-            let row = idx / 2;
-            let col = idx % 2;
-            let cx = if col == 0 { pad + col_w + col_gap } else { pad };
-            let cy = 92.0 + (row as f64) * 172.0;
-            let ch = 158.0;
-            c.fill_round_rect(cx, cy, col_w, ch, 14.0, t.surface);
-            c.stroke_round_rect(cx, cy, col_w, ch, 14.0, t.border, 1.0);
-            draw_icon(c, *ic, cx + col_w - 26.0, cy + 26.0, 16.0, t.accent);
-            c.draw_text(title, cx + 16.0, cy + 14.0, col_w - 56.0, 24.0, 13.5, true, t.accent, TextAlign::Right, true);
-            c.draw_text_wrapped(body, cx + 16.0, cy + 44.0, col_w - 32.0, ch - 52.0, 11.4, false, t.text, true, 1.38);
+        // شريط الأدوات العلوي: بحث + مسح + + أمر جديد
+        let top_y = 84.0;
+        self.draw_primary_btn(c, pad, top_y, 118.0, 32.0, Icon::Sparkle, "+ أمر جديد", t, UiAction::AddCustomCommand);
+        let search_lbl = if self.guide_query.trim().is_empty() {
+            "بحث في الأوامر...".to_string()
+        } else {
+            format!("بحث: {}", self.guide_query.chars().take(18).collect::<String>())
+        };
+        self.draw_ghost_btn(c, pad + 126.0, top_y, 186.0, 32.0, Icon::Target, &search_lbl, t, UiAction::PromptGuideSearch);
+        if !self.guide_query.trim().is_empty() {
+            self.draw_ghost_btn(c, pad + 318.0, top_y, 76.0, 32.0, Icon::Trash, "مسح", t, UiAction::ClearGuideSearch);
         }
+        let hint_badge = "قل «ارقام» للضغط على أي زر بالشاشة!";
+        c.draw_text(hint_badge, pad + 402.0, top_y, cw - 402.0, 32.0, 11.2, true, t.accent, TextAlign::Right, true);
+
+        // شريط تصنيف الأقسام
+        let cat_y = top_y + 40.0;
+        let mut cx = pad + cw;
+        for &cat in crate::catalog::CATEGORIES {
+            let pw = match cat {
+                "ماوس وأزرار" => 96.0,
+                "مخصّصة" => 74.0,
+                "الكل" => 58.0,
+                _ => 66.0,
+            };
+            cx -= pw;
+            if cx >= pad {
+                let on = self.guide_category == cat;
+                self.draw_pill(c, cx, cat_y, pw, 28.0, cat, on, t, UiAction::SetGuideCategory(cat));
+            }
+            cx -= 6.0;
+        }
+
+        // إطار الجدول القابل للتمرير
+        let ly = cat_y + 38.0;
+        let lh = (h - ly - 14.0).max(260.0);
+        c.fill_round_rect(pad, ly, cw, lh, 14.0, t.surface);
+        c.stroke_round_rect(pad, ly, cw, lh, 14.0, t.border, 1.0);
+
+        // رأس الأعمدة
+        let hh = 34.0;
+        c.draw_line(pad + 14.0, ly + hh, pad + cw - 14.0, ly + hh, t.border_soft, 1.0);
+        c.draw_text("الأمر", pad + cw - 208.0, ly, 188.0, hh, 11.5, true, t.muted, TextAlign::Right, true);
+        c.draw_text("تقول بالصوت", pad + cw - 472.0, ly, 250.0, hh, 11.5, true, t.muted, TextAlign::Right, true);
+        c.draw_text("الإجراء / الاختصار", pad + 98.0, ly, cw - 580.0, hh, 11.5, true, t.muted, TextAlign::Right, true);
+        c.draw_text("تحرير", pad + 18.0, ly, 72.0, hh, 11.5, true, t.muted, TextAlign::Center, true);
+
+        let row_h = 46.0;
+        let visible = ((lh - hh - 26.0) / row_h).floor().max(1.0) as usize;
+        let max_scroll = total.saturating_sub(visible) as i32;
+        let start = self.guide_scroll.clamp(0, max_scroll) as usize;
+        let end = (start + visible).min(total);
+
+        if filtered.is_empty() {
+            c.draw_text(
+                "لا توجد أوامر تطابق بحثك الحالي.",
+                pad + 20.0,
+                ly + hh + 60.0,
+                cw - 40.0,
+                32.0,
+                13.5,
+                false,
+                t.muted,
+                TextAlign::Center,
+                true,
+            );
+        }
+
+        for (slot, it) in filtered[start..end].iter().enumerate() {
+            let ry = ly + hh + (slot as f64) * row_h;
+            if slot % 2 == 1 {
+                c.fill_rect(pad + 4.0, ry + 1.0, cw - 8.0, row_h - 2.0, Color::rgba(255, 255, 255, if self.dark { 0.02 } else { 0.0 }));
+            }
+            if slot > 0 {
+                c.draw_line(pad + 14.0, ry, pad + cw - 14.0, ry, t.border_soft, 1.0);
+            }
+
+            let lbl_col = if it.disabled { t.muted } else { t.text };
+            let badge = if it.disabled {
+                " [معطّل]"
+            } else if it.overridden {
+                " [معدّل]"
+            } else {
+                ""
+            };
+            let lbl_disp: String = format!("{}{}", it.label, badge).chars().take(28).collect();
+            c.draw_text(&lbl_disp, pad + cw - 208.0, ry, 188.0, row_h, 11.4, true, if it.overridden { t.accent } else { lbl_col }, TextAlign::Right, true);
+
+            let aliases_s: String = it.aliases.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
+            let aliases_disp: String = aliases_s.chars().take(38).collect();
+            c.draw_text(&aliases_disp, pad + cw - 472.0, ry, 250.0, row_h, 11.0, false, lbl_col, TextAlign::Right, aliases_disp.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch)));
+
+            let acts_s = it.actions.join(" → ");
+            let acts_disp: String = acts_s.chars().take(36).collect();
+            let acts_rtl = acts_disp.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch));
+            c.draw_text(&acts_disp, pad + 96.0, ry, cw - 576.0, row_h, 10.4, false, t.muted, TextAlign::Right, acts_rtl);
+
+            if it.editable {
+                // نجد الفهرس الفعلي داخل self.guide_items لإرساله عند النقر
+                let real_idx = self.guide_items.iter().position(|x| x.id == it.id).unwrap_or(0);
+                self.draw_ghost_btn(
+                    c,
+                    pad + 18.0,
+                    ry + 8.0,
+                    72.0,
+                    30.0,
+                    Icon::Settings,
+                    "تعديل",
+                    t,
+                    UiAction::EditCommandIndex(real_idx),
+                );
+            } else {
+                c.draw_text("أساسي", pad + 18.0, ry, 72.0, row_h, 10.5, false, t.muted, TextAlign::Center, true);
+            }
+        }
+
+        // شريط التمرير السفلي للمعلومات
+        let foot_s = if total > 0 {
+            format!("عرض {}–{} من {} · مرّر بعجلة الماوس لرؤية الباقي", start + 1, end, total)
+        } else {
+            "0 أمر".into()
+        };
+        c.draw_text(&foot_s, pad + 18.0, ly + lh - 24.0, cw - 36.0, 20.0, 10.5, false, t.muted, TextAlign::Center, true);
     }
 
     fn draw_set_row_label(&self, c: &mut dyn Canvas, pad: f64, ry: f64, cw: f64, lbl: &str, t: Theme) {
