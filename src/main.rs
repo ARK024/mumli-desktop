@@ -12,6 +12,7 @@ mod config;
 mod formatters;
 mod grammar;
 mod json;
+mod mf_audio;
 mod router;
 mod spacing;
 mod storage;
@@ -250,10 +251,11 @@ fn run_selftest(args: &Args) -> i32 {
                 &format!("{:.1}ث في {:.2}ث (RTF {:.2}) | «{}»", dur, dt, dt / dur.max(0.001), text.chars().take(42).collect::<String>()),
             );
 
-            // فحص الإملاء الحيّ المحاكى
+            // فحص الإملاء الحيّ المحاكى (مع hotwords عربية للتأكد من عدم حدوث أي deadlock في set_context!)
             let t_live = Instant::now();
             let mut committed = String::new();
-            if let Ok(sess) = eng.create_session(Some("ar"), 1, 2, None) {
+            let hw = commands::context_hints("dictate");
+            if let Ok(sess) = eng.create_session(Some("ar"), 1, 2, Some(hw)) {
                 let step = (SAMPLE_RATE as usize) / 10;
                 for chunk in pcm.chunks(step) {
                     for ev in sess.push(chunk) {
@@ -275,6 +277,31 @@ fn run_selftest(args: &Args) -> i32 {
                 "الإملاء الحي",
                 &format!("{:.2}ث | {} حرف | «{}»", t_live.elapsed().as_secs_f64(), committed.chars().count(), committed.chars().take(36).collect::<String>()),
             );
+
+            // فحص فك ترميز MP3 الأصلي على ويندوز عبر Windows Media Foundation (بدون ffmpeg)
+            #[cfg(windows)]
+            {
+                let mp3_opt = [
+                    PathBuf::from("tests/sample_ar.mp3"),
+                    base_dir().join("tests/sample_ar.mp3"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file());
+                if let Some(mp3_path) = mp3_opt {
+                    let t_mp3 = Instant::now();
+                    match audio::load_audio(&mp3_path) {
+                        Ok(mp3_pcm) => {
+                            let dur_m = mp3_pcm.len() as f64 / SAMPLE_RATE as f64;
+                            report(
+                                dur_m > 5.0,
+                                "MP3 (Media Foundation)",
+                                &format!("{:.1}ث صوت في {:.2}ث بدون ffmpeg", dur_m, t_mp3.elapsed().as_secs_f64()),
+                            );
+                        }
+                        Err(e) => report(false, "MP3 (Media Foundation)", &e),
+                    }
+                }
+            }
             }
             Err(e) => {
                 report(false, "التفريغ", &format!("تعذّر فك ترميز العيّنة: {}", e));
@@ -359,6 +386,7 @@ fn run_windows_tray(args: Args) -> i32 {
         let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         storage::log_line(&format!("[models] {} exists={} size={}B", name, p.is_file(), sz));
     }
+    win32::log_mic_devices();
     storage::log_line(&format!("[log] {}", log_path.display()));
 
     let (ev_tx, ev_rx) = mpsc::channel::<win32::TrayEvent>();

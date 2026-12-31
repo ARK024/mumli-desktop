@@ -20,6 +20,22 @@ pub fn load_audio(path: &Path) -> Result<Vec<f32>, String> {
     if is_riff_wav {
         return decode_wav(path);
     }
+    #[cfg(windows)]
+    {
+        match crate::mf_audio::decode_with_mf(path) {
+            Ok(pcm) => return Ok(pcm),
+            Err(mf_err) => {
+                if let Ok(pcm) = decode_with_ffmpeg(path) {
+                    return Ok(pcm);
+                }
+                return Err(format!(
+                    "{} (ولم يُعثر على ffmpeg كبديل).",
+                    mf_err
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
     decode_with_ffmpeg(path)
 }
 

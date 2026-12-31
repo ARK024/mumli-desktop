@@ -377,9 +377,21 @@ pub mod imp {
         fn DeleteDC(hdc: *mut c_void) -> i32;
     }
 
+    #[repr(C)]
+    struct WaveInCapsW {
+        w_mid: u16,
+        w_pid: u16,
+        v_driver_version: u32,
+        sz_pname: [u16; 32],
+        dw_formats: u32,
+        w_channels: u16,
+        w_reserved1: u16,
+    }
+
     #[link(name = "winmm")]
     unsafe extern "system" {
         fn waveInGetNumDevs() -> u32;
+        fn waveInGetDevCapsW(u_device_id: usize, pwic: *mut WaveInCapsW, cbwic: u32) -> u32;
         fn waveInOpen(
             phwi: *mut *mut c_void,
             u_device_id: u32,
@@ -398,6 +410,21 @@ pub mod imp {
 
     pub fn mic_device_count() -> u32 {
         unsafe { waveInGetNumDevs() }
+    }
+
+    pub fn log_mic_devices() {
+        let n = mic_device_count();
+        for i in 0..n {
+            let mut caps: WaveInCapsW = unsafe { zeroed() };
+            let rc = unsafe { waveInGetDevCapsW(i as usize, &mut caps, size_of::<WaveInCapsW>() as u32) };
+            let name = if rc == 0 {
+                let end = caps.sz_pname.iter().position(|&c| c == 0).unwrap_or(caps.sz_pname.len());
+                String::from_utf16_lossy(&caps.sz_pname[..end])
+            } else {
+                format!("(err={})", rc)
+            };
+            crate::storage::log_line(&format!("[mic] جهاز #{}: {}", i, name));
+        }
     }
 
     fn mm_error_desc(code: u32) -> &'static str {
@@ -1012,6 +1039,7 @@ pub mod imp {
 
         let ch_n = chosen_ch as usize;
         let mut logged_first = false;
+        let mut logged_voice = false;
         while !stop.load(Ordering::Relaxed) {
             let mut got_any = false;
             for (i, h) in hdrs.iter_mut().enumerate() {
@@ -1035,14 +1063,19 @@ pub mod imp {
                         } else {
                             crate::audio::resample_linear(&mono, chosen_rate, 16_000)
                         };
+                        let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
                         if !logged_first {
                             logged_first = true;
-                            let peak = samples
-                                .iter()
-                                .fold(0.0f32, |m, &x| m.max(x.abs()));
                             crate::storage::log_line(&format!(
                                 "[mic] أول حزمة صوت: {} عيّنة (16kHz) · peak={:.4}",
                                 samples.len(),
+                                peak
+                            ));
+                        }
+                        if !logged_voice && peak > 0.015 {
+                            logged_voice = true;
+                            crate::storage::log_line(&format!(
+                                "[mic] تم التقاط صوت فعلي! peak={:.4}",
                                 peak
                             ));
                         }

@@ -514,6 +514,8 @@ impl Engine {
             engine: self,
             handle: h,
         };
+        // فكّ القفل قبل استدعاء set_context حتى لا يحدث Self-Deadlock على نفس الخيط!
+        drop(_g);
         if let Some(hw) = normalize_hotwords(hotwords) {
             s.set_context(&hw, 0.0);
         }
