@@ -99,44 +99,82 @@ pub fn writable_data_dir(preferred: &Path) -> PathBuf {
 }
 
 pub fn local_stamp() -> (String, String, String, String, String, String, &'static str) {
-    // UTC ISO-8601 بسيط بدون تبعيات خارجية (متوافق مع Windows وLinux)
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    // Howard Hinnant's civil_from_days
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6)
-    let wday = ((days + 3).rem_euclid(7)) as usize;
-    const WEEKDAYS: [&str; 7] = [
+    const WEEKDAYS_SUN0: [&str; 7] = [
+        "الأحد",
         "الإثنين",
         "الثلاثاء",
         "الأربعاء",
         "الخميس",
         "الجمعة",
         "السبت",
-        "الأحد",
     ];
-    let ys = format!("{:04}", year);
-    let ms = format!("{:02}", m);
-    let ds = format!("{:02}", d);
-    let date = format!("{}-{}-{}", ys, ms, ds);
-    let time = format!("{:02}:{:02}", hour, min);
-    let datetime = format!("{} {}", date, time);
-    (date, time, datetime, ys, ms, ds, WEEKDAYS[wday])
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(st: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        let ys = format!("{:04}", st.w_year);
+        let ms = format!("{:02}", st.w_month);
+        let ds = format!("{:02}", st.w_day);
+        let date = format!("{}-{}-{}", ys, ms, ds);
+        let time = format!("{:02}:{:02}", st.w_hour, st.w_minute);
+        let datetime = format!("{} {}", date, time);
+        let wday = WEEKDAYS_SUN0[(st.w_day_of_week as usize) % 7];
+        return (date, time, datetime, ys, ms, ds, wday);
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400);
+        let hour = sod / 3600;
+        let min = (sod % 3600) / 60;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + if m <= 2 { 1 } else { 0 };
+        // 1970-01-01 was Thursday (index 4 in Sun=0..Sat=6)
+        let wday = ((days + 4).rem_euclid(7)) as usize;
+        let ys = format!("{:04}", year);
+        let ms = format!("{:02}", m);
+        let ds = format!("{:02}", d);
+        let date = format!("{}-{}-{}", ys, ms, ds);
+        let time = format!("{:02}:{:02}", hour, min);
+        let datetime = format!("{} {}", date, time);
+        (date, time, datetime, ys, ms, ds, WEEKDAYS_SUN0[wday])
+    }
 }
 
 pub fn expand_placeholders(text: &str, clipboard: Option<&str>) -> String {

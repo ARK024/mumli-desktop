@@ -45,6 +45,8 @@ struct Args {
     selftest: bool,
     screenshot_ui: Option<PathBuf>,
     lang: String,
+    format: String,
+    out: Option<PathBuf>,
     max_seconds: Option<f64>,
     models: PathBuf,
     lib: Option<PathBuf>,
@@ -56,6 +58,8 @@ fn parse_args() -> Args {
         selftest: false,
         screenshot_ui: None,
         lang: "ar".into(),
+        format: "txt".into(),
+        out: None,
         max_seconds: None,
         models: base_dir().join("models"),
         lib: None,
@@ -74,6 +78,14 @@ fn parse_args() -> Args {
             }
             "--lang" if i + 1 < raw.len() => {
                 args.lang = raw[i + 1].clone();
+                i += 2;
+            }
+            "--format" if i + 1 < raw.len() => {
+                args.format = raw[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "--out" if i + 1 < raw.len() => {
+                args.out = Some(PathBuf::from(&raw[i + 1]));
                 i += 2;
             }
             "--max-seconds" if i + 1 < raw.len() => {
@@ -96,9 +108,9 @@ fn parse_args() -> Args {
                 println!(
                     "مُملي للكمبيوتر (Rust) v{}\n\
                      الاستخدام:\n\
-                       mumli                           تشغيل أيقونة شريط المهام والإملاء المباشر\n\
-                       mumli --transcribe FILE         تفريغ ملف بدون واجهة\n\
-                       mumli --selftest                فحص ذاتي للمحرّك والأوامر",
+                       mumli                                        تشغيل أيقونة شريط المهام والإملاء المباشر\n\
+                       mumli --transcribe FILE [--format txt|srt|vtt] [--out FILE]  تفريغ ملف بدون واجهة\n\
+                       mumli --selftest                             فحص ذاتي للمحرّك والأوامر",
                     VERSION
                 );
                 std::process::exit(0);
@@ -178,19 +190,31 @@ fn run_cli(args: &Args, file: &Path) -> i32 {
         }
     };
     let t1 = Instant::now();
-    let text = match eng.transcribe(&pcm, langs.as_deref(), beam, None, |_| {}) {
-        Ok(t) => t,
+    let (text, segs) = match eng.transcribe_timed(&pcm, langs.as_deref(), beam, None, |_| {}) {
+        Ok(res) => res,
         Err(e) => {
             eprintln!("❌ {}", e);
             return 1;
         }
     };
     let took = t1.elapsed().as_secs_f64();
+    let formatted = match args.format.as_str() {
+        "srt" => asr::format_srt(&segs),
+        "vtt" => asr::format_vtt(&segs),
+        _ => text.clone(),
+    };
+    if let Some(ref out_path) = args.out {
+        if let Err(e) = std::fs::write(out_path, &formatted) {
+            eprintln!("❌ تعذّرت كتابة ملف الإخراج: {}", e);
+            return 1;
+        }
+        println!("✓ حُفظ الناتج ({}) في: {}", args.format, out_path.display());
+    }
     println!(
         "({:.2}s) | معامل السرعة {:.2}x (1.00x = الزمن الحقيقي)\n\n{}",
         took,
         took / dur.max(0.001),
-        text
+        formatted
     );
     if text.trim().is_empty() { 1 } else { 0 }
 }
@@ -499,6 +523,7 @@ fn run_windows_tray(args: Args) -> i32 {
     let active_file_job = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut pending_actions: Vec<ui::UiAction> = Vec::new();
     let mut dropped_files: Vec<PathBuf> = Vec::new();
+    let mut started_via_ptt = false;
     let mut last_ui_sync = Instant::now();
     let mut overlay_flash_until: Option<Instant> = None;
     let mut running = true;
@@ -672,6 +697,7 @@ fn run_windows_tray(args: Args) -> i32 {
                                 active_mic = Some(mic);
                                 audio_rx = Some(rx);
                                 rec_started = Some(Instant::now());
+                                started_via_ptt = settings.ptt && win32::is_hotkey_down(&settings.hotkey);
                                 tray.set_recording(true);
                                 ui::win_gdiplus::set_overlay_visible(true);
                                 if settings.beep {
@@ -831,6 +857,16 @@ fn run_windows_tray(args: Args) -> i32 {
                     }
                     refresh_ui_settings(&settings, None);
                 }
+                ui::UiAction::TogglePtt => {
+                    settings.ptt = !settings.ptt;
+                    settings.save_patch();
+                    let msg = if settings.ptt {
+                        "وضع الاختصار: اضغط وتكلّم (PTT)"
+                    } else {
+                        "وضع الاختصار: اضغط للتبديل (بدء/إيقاف)"
+                    };
+                    refresh_ui_settings(&settings, Some(msg));
+                }
                 ui::UiAction::ToggleAutostart => {
                     let want = !win32::is_autostart_enabled();
                     let ok = win32::set_autostart(want);
@@ -903,12 +939,14 @@ fn run_windows_tray(args: Args) -> i32 {
                 }
                 ui::UiAction::CancelFile => {
                     active_file_job.fetch_add(1, Ordering::SeqCst);
+                    dropped_files.clear();
                     if let Some(c) = file_cancel.take() {
                         c.store(true, Ordering::Relaxed);
                     }
                     ui::win_gdiplus::update_state(|u| {
                         u.file_phase = "idle".into();
                         u.file_progress = 0.0;
+                        u.file_queue_count = 0;
                         u.file_error.clear();
                         u.toast = Some("تم إلغاء التفريغ".into());
                     });
@@ -946,10 +984,36 @@ fn run_windows_tray(args: Args) -> i32 {
                         ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم حفظ ملف الترجمة .srt".into()));
                     }
                 }
+                ui::UiAction::SaveFileVtt => {
+                    let mut vtt = String::new();
+                    ui::win_gdiplus::update_state(|u| vtt = u.file_vtt.clone());
+                    if !vtt.is_empty()
+                        && let Some(dest) = win32::save_text_file_dialog("مُملي-ترجمة.vtt")
+                        && std::fs::write(&dest, &vtt).is_ok()
+                    {
+                        ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم حفظ ملف الترجمة .vtt".into()));
+                    }
+                }
                 ui::UiAction::OpenSettingsFile => {
                     let p = ddir.join("settings.json");
                     if !p.exists() {
                         settings.save_patch();
+                    }
+                    win32::shell_open(&p.to_string_lossy());
+                }
+                ui::UiAction::OpenCommandsFile => {
+                    let cdir = ddir.join("commands");
+                    let _ = std::fs::create_dir_all(&cdir);
+                    let p = cdir.join("custom.mumli");
+                    if !p.exists() {
+                        let tpl = "# أوامر مُملي المخصّصة (تُعاد تحميلها تلقائيًا)\n\
+                                   # صيغة عامة: العبارة = النص أو @اختصار أو url:... أو app:... أو note:...\n\
+                                   # تحيتي = السلام عليكم ورحمة الله وبركاته\n\
+                                   # بريدي = name@example.com\n\
+                                   # (افتح|شغل) الموقع = url:https://example.com\n\
+                                   # [chrome]\n\
+                                   # المطور = @ctrl+shift+i\n";
+                        let _ = std::fs::write(&p, tpl);
                     }
                     win32::shell_open(&p.to_string_lossy());
                 }
@@ -975,9 +1039,12 @@ fn run_windows_tray(args: Args) -> i32 {
             }
         }
 
-        // بدء تفريغ أي ملف تم اختياره أو سحبه وإفلاته على النافذة (مع توليد .srt تلقائيًا!)
-        if let Some(path) = dropped_files.pop() {
-            dropped_files.clear();
+        // تشغيل مهام التفريغ بالتتابع (يدعم طابور سحب وإفلات عدة ملفات دفعة واحدة!)
+        let file_busy = file_cancel.is_some();
+        if !dropped_files.is_empty() && (!file_busy || dropped_files.len() == 1 && active_file_job.load(Ordering::SeqCst) == 0) {
+            let path = dropped_files.remove(0);
+            let remaining = dropped_files.len();
+            let batch_mode = remaining > 0;
             if let Some(c) = file_cancel.take() {
                 c.store(true, Ordering::Relaxed);
             }
@@ -994,21 +1061,24 @@ fn run_windows_tray(args: Args) -> i32 {
                 .to_string();
             let fsize = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             storage::log_line(&format!(
-                "[file] بدء مهمة #{}: path='{}' size={}B lang={} dialect={} speed={}",
+                "[file] بدء مهمة #{}: path='{}' size={}B lang={} dialect={} speed={} queue={}",
                 my_job,
                 path.display(),
                 fsize,
                 settings.lang,
                 settings.dialect,
-                settings.speed
+                settings.speed,
+                remaining
             ));
             ui::win_gdiplus::update_state(|u| {
                 u.tab = ui::Tab::File;
                 u.file_phase = "working".into();
                 u.file_name = format!("{} (فك الترميز...)", fname);
                 u.file_progress = 0.05;
+                u.file_queue_count = remaining;
                 u.file_scroll = 0;
                 u.file_srt.clear();
+                u.file_vtt.clear();
                 u.file_error.clear();
                 u.toast = None;
             });
@@ -1023,6 +1093,7 @@ fn run_windows_tray(args: Args) -> i32 {
             } else {
                 None
             };
+            let path_bg = path.clone();
             std::thread::Builder::new()
                 .name("mumli-file-asr".into())
                 .spawn(move || {
@@ -1043,7 +1114,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         }
                     };
                     let t_dec = Instant::now();
-                    let pcm = match audio::load_audio(&path) {
+                    let pcm = match audio::load_audio(&path_bg) {
                         Ok(p) => {
                             storage::log_line(&format!(
                                 "[file] فك الترميز نجح #{}: {:.1}s صوت ({} عيّنة) في {:.2}s",
@@ -1110,8 +1181,15 @@ fn run_windows_tray(args: Args) -> i32 {
                     match res {
                         Ok((text, segs)) => {
                             let srt = asr::format_srt(&segs);
+                            let vtt = asr::format_vtt(&segs);
+                            if batch_mode && !text.trim().is_empty() {
+                                let _ = std::fs::write(path_bg.with_extension("txt"), &text);
+                                if !srt.is_empty() {
+                                    let _ = std::fs::write(path_bg.with_extension("srt"), &srt);
+                                }
+                            }
                             storage::log_line(&format!(
-                                "[file] اكتمل #{}: {} حرف · {} مقطع SRT في {:.2}s",
+                                "[file] اكتمل #{}: {} حرف · {} مقطع في {:.2}s",
                                 my_job,
                                 text.chars().count(),
                                 segs.len(),
@@ -1120,13 +1198,19 @@ fn run_windows_tray(args: Args) -> i32 {
                             if text.trim().is_empty() {
                                 fail_file("لم يُلتقط كلام واضح في الملف — تحقّق من اللغة المختارة ومستوى الصوت.".into());
                             } else {
+                                let toast_msg = if batch_mode {
+                                    "✓ حُفظ TXT+SRT بجانب الملف — جارٍ التالي"
+                                } else {
+                                    "✓ اكتمل تفريغ الملف (TXT + SRT + VTT)"
+                                };
                                 ui::win_gdiplus::update_state(|u| {
                                     u.file_phase = "done".into();
                                     u.file_progress = 1.0;
                                     u.file_error.clear();
                                     u.file_text = text;
                                     u.file_srt = srt;
-                                    u.toast = Some("✓ اكتمل تفريغ الملف (TXT + SRT)".into());
+                                    u.file_vtt = vtt;
+                                    u.toast = Some(toast_msg.into());
                                 });
                             }
                         }
@@ -1134,6 +1218,17 @@ fn run_windows_tray(args: Args) -> i32 {
                     }
                 })
                 .ok();
+        }
+        if file_cancel.is_some() {
+            let mut finished = false;
+            ui::win_gdiplus::update_state(|u| {
+                if u.file_phase == "done" || u.file_phase == "error" {
+                    finished = true;
+                }
+            });
+            if finished {
+                file_cancel = None;
+            }
         }
 
         // معالجة البث الحيّ من الميكروفون
@@ -1406,6 +1501,18 @@ fn run_windows_tray(args: Args) -> i32 {
                                 current_lang = settings.lang.clone();
                                 break;
                             }
+                            if started_via_ptt && settings.ptt && !win32::is_hotkey_down(&settings.hotkey) {
+                                // في وضع اضغط-وتكلّم (PTT): إيقاف فوري عند رفع اليد عن الاختصار
+                                started_via_ptt = false;
+                                if let Some(mic) = active_mic.take() {
+                                    mic.stop();
+                                }
+                                tray.set_recording(false);
+                                if settings.beep {
+                                    win32::play_chime(false);
+                                }
+                                break;
+                            }
                         }
                         // تصريف آخر ما تبقّى من المحرّك قبل إغلاق الجلسة
                         for ev in sess.finish() {
@@ -1417,7 +1524,6 @@ fn run_windows_tray(args: Args) -> i32 {
                             win32::mouse_release(false);
                             win32::mouse_release(true);
                             ui::win_gdiplus::set_overlay_visible(false);
-                    ui::win_gdiplus::set_grid_visible(false);
                             ui::win_gdiplus::set_grid_visible(false);
                             audio_rx = None;
                             rec_started = None;
@@ -1519,6 +1625,7 @@ fn run_screenshots(out_dir: &Path) -> i32 {
             u.file_name = "lecture_04.mp3".into();
             u.file_text = "مرحبا بكم في برنامج مُملي للكمبيوتر بنسخة Rust الجديدة. تم تفريغ هذا الملف مباشرة عبر Windows Media Foundation بدون الحاجة إلى ffmpeg، ويمكنك الآن حفظ النتيجة كملف نصي TXT أو كملف ترجمة SRT بتوقيتات دقيقة.".into();
             u.file_srt = "1\n00:00:00,000 --> 00:00:04,200\nمرحبا بكم في برنامج مُملي".into();
+            u.file_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:04.200\nمرحبا بكم في برنامج مُملي".into();
         })),
         ("after_settings.png", Box::new(|u| { u.tab = ui::Tab::Settings; u.dark = true; })),
         ("after_guide.png", Box::new(|u| { u.tab = ui::Tab::Guide; u.dark = true; })),
@@ -1736,6 +1843,11 @@ mod tests {
         let srt = asr::format_srt(&segs);
         assert!(srt.contains("00:00:01,200 --> 00:00:04,500"));
         assert!(srt.contains("مرحبا بكم في مُملي"));
+
+        let vtt = asr::format_vtt(&segs);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.200 --> 00:00:04.500"));
+        assert!(vtt.contains("مرحبا بكم في مُملي"));
 
         let long = "كلمة ".repeat(200);
         let scrolled = ui::slice_scrolled_text(&long, 3, 200);

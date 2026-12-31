@@ -388,6 +388,24 @@ pub fn format_srt(segments: &[TimedSegment]) -> String {
     out
 }
 
+pub fn format_vtt(segments: &[TimedSegment]) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for seg in segments {
+        let clean = seg.text.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let end = seg.end_s.max(seg.start_s + 0.3);
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_srt_time(seg.start_s).replace(',', "."),
+            format_srt_time(end).replace(',', "."),
+            clean
+        ));
+    }
+    out
+}
+
 fn group_timed_words(words: &[(f64, f64, String)]) -> Vec<TimedSegment> {
     let mut segs: Vec<TimedSegment> = Vec::new();
     let mut cur_words: Vec<String> = Vec::new();

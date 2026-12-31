@@ -586,15 +586,20 @@ pub mod imp {
             }
             WM_DROPFILES => {
                 let hdrop = wp as *mut c_void;
-                let mut buf = [0u16; 1024];
-                let len = unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
-                if len > 0 {
-                    let s = String::from_utf16_lossy(&buf[..len as usize]);
-                    if let Some(dm) = DROP_TX.get()
-                        && let Ok(g) = dm.lock()
-                        && let Some(tx) = g.as_ref()
-                    {
-                        let _ = tx.send(std::path::PathBuf::from(s));
+                let count = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+                if count > 0
+                    && let Some(dm) = DROP_TX.get()
+                    && let Ok(g) = dm.lock()
+                    && let Some(tx) = g.as_ref()
+                {
+                    let mut buf = [0u16; 1024];
+                    for idx in 0..count {
+                        let len =
+                            unsafe { DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32) };
+                        if len > 0 {
+                            let s = String::from_utf16_lossy(&buf[..len as usize]);
+                            let _ = tx.send(std::path::PathBuf::from(s));
+                        }
                     }
                 }
                 unsafe { DragFinish(hdrop) };

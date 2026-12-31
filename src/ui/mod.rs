@@ -39,6 +39,7 @@ pub enum UiAction {
     SetHotkey(&'static str),
     CycleMic,
     ToggleBeep,
+    TogglePtt,
     ToggleAutostart,
     PickFile,
     CancelFile,
@@ -46,10 +47,12 @@ pub enum UiAction {
     CopyHistory(usize),
     SaveFileTxt,
     SaveFileSrt,
+    SaveFileVtt,
     ScrollLive(i32),
     ScrollFile(i32),
     ReformatFile,
     OpenSettingsFile,
+    OpenCommandsFile,
     OpenNotesFile,
     OpenAppFolder,
     RunSelftest,
@@ -255,6 +258,8 @@ pub struct UiState {
     pub file_progress: f32,
     pub file_text: String,
     pub file_srt: String,
+    pub file_vtt: String,
+    pub file_queue_count: usize,
     pub file_scroll: i32,
     pub file_error: String,
     pub mics: Vec<String>,
@@ -290,6 +295,8 @@ impl UiState {
             file_progress: 0.0,
             file_text: String::new(),
             file_srt: String::new(),
+            file_vtt: String::new(),
+            file_queue_count: 0,
             file_scroll: 0,
             file_error: String::new(),
             mics: Vec::new(),
@@ -1021,18 +1028,22 @@ impl UiState {
             );
             let ab_y = oy + oh - 50.0;
             let mut bx = pad + cw - 18.0;
+            bx -= 104.0;
+            self.draw_primary_btn(c, bx, ab_y, 104.0, 36.0, Icon::Copy, "نسخ النص", t, UiAction::CopyFile);
             bx -= 114.0;
-            self.draw_primary_btn(c, bx, ab_y, 114.0, 36.0, Icon::Copy, "نسخ النص", t, UiAction::CopyFile);
-            bx -= 122.0;
-            self.draw_ghost_btn(c, bx, ab_y, 114.0, 36.0, Icon::Sparkle, "إعادة تنسيق", t, UiAction::ReformatFile);
-            bx -= 110.0;
-            self.draw_ghost_btn(c, bx, ab_y, 102.0, 36.0, Icon::Save, "حفظ .txt", t, UiAction::SaveFileTxt);
+            self.draw_ghost_btn(c, bx, ab_y, 106.0, 36.0, Icon::Sparkle, "تنسيق", t, UiAction::ReformatFile);
+            bx -= 100.0;
+            self.draw_ghost_btn(c, bx, ab_y, 92.0, 36.0, Icon::Save, "حفظ .txt", t, UiAction::SaveFileTxt);
             if !self.file_srt.is_empty() {
-                bx -= 110.0;
-                self.draw_ghost_btn(c, bx, ab_y, 102.0, 36.0, Icon::Save, "حفظ .srt", t, UiAction::SaveFileSrt);
+                bx -= 100.0;
+                self.draw_ghost_btn(c, bx, ab_y, 92.0, 36.0, Icon::Save, "حفظ .srt", t, UiAction::SaveFileSrt);
             }
-            bx -= 110.0;
-            self.draw_ghost_btn(c, bx, ab_y, 102.0, 36.0, Icon::File, "ملف آخر", t, UiAction::PickFile);
+            if !self.file_vtt.is_empty() {
+                bx -= 100.0;
+                self.draw_ghost_btn(c, bx, ab_y, 92.0, 36.0, Icon::Save, "حفظ .vtt", t, UiAction::SaveFileVtt);
+            }
+            bx -= 102.0;
+            self.draw_ghost_btn(c, bx, ab_y, 94.0, 36.0, Icon::File, "ملف آخر", t, UiAction::PickFile);
             return;
         }
 
@@ -1090,8 +1101,13 @@ impl UiState {
         } else if self.file_phase == "working" {
             c.fill_circle(cx, cy, 42.0, t.accent_soft);
             draw_icon(c, Icon::Wave, cx, cy, 34.0, t.accent);
+            let title_q = if self.file_queue_count > 0 {
+                format!("جارٍ تفريغ: {}  (متبقٍّ {} في الطابور)", self.file_name, self.file_queue_count)
+            } else {
+                format!("جارٍ تفريغ: {}", self.file_name)
+            };
             c.draw_text(
-                &format!("جارٍ تفريغ: {}", self.file_name),
+                &title_q,
                 pad + 40.0,
                 dy + 158.0,
                 cw - 80.0,
@@ -1272,12 +1288,23 @@ impl UiState {
             UiAction::CycleMic,
         );
 
-        // بطاقة 2: الاختصار العام
+        // بطاقة 2: الاختصار العام + وضع اضغط-وتكلّم (Push-to-Talk)
         let y2 = y1 + h1 + 16.0;
         let h2 = 104.0;
         c.fill_round_rect(pad, y2, cw, h2, 16.0, t.surface);
         c.stroke_round_rect(pad, y2, cw, h2, 16.0, t.border, 1.0);
-        c.draw_text("الاختصار العام لبدء وإيقاف الإملاء", pad + 22.0, y2 + 14.0, cw - 44.0, 22.0, 13.5, true, t.text, TextAlign::Right, true);
+        c.draw_text("الاختصار العام لبدء وإيقاف الإملاء", pad + 200.0, y2 + 14.0, cw - 222.0, 24.0, 13.5, true, t.text, TextAlign::Right, true);
+        self.draw_pill(
+            c,
+            pad + 22.0,
+            y2 + 11.0,
+            162.0,
+            28.0,
+            if self.settings.ptt { "✓ اضغط وتكلّم (PTT)" } else { "وضع: اضغط للتبديل" },
+            self.settings.ptt,
+            t,
+            UiAction::TogglePtt,
+        );
         let mut hx = pad + 22.0;
         for (val, lbl) in [
             ("off", "معطّل"),
@@ -1299,15 +1326,17 @@ impl UiState {
         c.stroke_round_rect(pad, y3, cw, h3, 16.0, t.border, 1.0);
         c.draw_text("أدوات سريعة والتشغيل مع ويندوز", pad + 22.0, y3 + 14.0, cw - 44.0, 22.0, 13.5, true, t.text, TextAlign::Right, true);
 
-        let bw = (cw - 80.0) / 5.0;
+        let bw = (cw - 80.0) / 6.0;
         let mut fx = pad + cw - 20.0;
         fx -= bw;
-        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Settings, "settings.json", t, UiAction::OpenSettingsFile);
-        fx -= bw + 10.0;
+        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Settings, "settings", t, UiAction::OpenSettingsFile);
+        fx -= bw + 8.0;
+        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Keyboard, "أوامري", t, UiAction::OpenCommandsFile);
+        fx -= bw + 8.0;
         self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::File, "notes.txt", t, UiAction::OpenNotesFile);
-        fx -= bw + 10.0;
-        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Folder, "مجلد البرنامج", t, UiAction::OpenAppFolder);
-        fx -= bw + 10.0;
+        fx -= bw + 8.0;
+        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Folder, "المجلد", t, UiAction::OpenAppFolder);
+        fx -= bw + 8.0;
         self.draw_pill(
             c,
             fx,
@@ -1319,7 +1348,7 @@ impl UiState {
             t,
             UiAction::ToggleAutostart,
         );
-        fx -= bw + 10.0;
+        fx -= bw + 8.0;
         self.draw_primary_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Check, "فحص ذاتي", t, UiAction::RunSelftest);
     }
 

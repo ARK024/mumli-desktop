@@ -807,6 +807,30 @@ pub mod imp {
         unsafe { (GetSystemMetrics(0).max(640), GetSystemMetrics(1).max(480)) }
     }
 
+    pub fn is_hotkey_down(spec: &str) -> bool {
+        unsafe extern "system" {
+            fn GetAsyncKeyState(vkey: i32) -> i16;
+        }
+        let (mods, vk) = parse_hotkey(spec);
+        if vk == 0 {
+            return false;
+        }
+        let down = |k: i32| unsafe { (GetAsyncKeyState(k) as u16 & 0x8000) != 0 };
+        if !down(vk as i32) {
+            return false;
+        }
+        if (mods & MOD_CONTROL) != 0 && !down(0x11) {
+            return false;
+        }
+        if (mods & MOD_ALT) != 0 && !down(0x12) {
+            return false;
+        }
+        if (mods & MOD_SHIFT) != 0 && !down(0x10) {
+            return false;
+        }
+        true
+    }
+
     // --------------------- التشغيل التلقائي مع ويندوز (HKCU Run) --------------------- //
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -1755,6 +1779,10 @@ pub fn set_cursor(_x: i32, _y: i32) -> bool {
 #[cfg(not(windows))]
 pub fn screen_size() -> (i32, i32) {
     (1920, 1080)
+}
+#[cfg(not(windows))]
+pub fn is_hotkey_down(_spec: &str) -> bool {
+    false
 }
 #[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {

@@ -77,6 +77,7 @@ pub struct Settings {
     pub mode: String,
     pub speed: String,
     pub hotkey: String,
+    pub ptt: bool,
     pub beep: bool,
     pub hotwords: String,
     pub snippets: String,
@@ -94,6 +95,7 @@ impl Default for Settings {
             mode: "dictate".into(),
             speed: "fast".into(),
             hotkey: "ctrl+alt+m".into(),
+            ptt: false,
             beep: true,
             hotwords: String::new(),
             snippets: String::new(),
@@ -138,6 +140,9 @@ impl Settings {
         if let Some(v) = j.get("hotkey").and_then(Json::as_str) {
             s.hotkey = v.to_string();
         }
+        if let Some(v) = j.get("ptt").and_then(Json::as_bool) {
+            s.ptt = v;
+        }
         if let Some(v) = j.get("beep").and_then(Json::as_bool) {
             s.beep = v;
         }
@@ -174,6 +179,7 @@ impl Settings {
         obj.set_obj("mode", Json::Str(self.mode.clone()));
         obj.set_obj("speed", Json::Str(self.speed.clone()));
         obj.set_obj("hotkey", Json::Str(self.hotkey.clone()));
+        obj.set_obj("ptt", Json::Bool(self.ptt));
         obj.set_obj("beep", Json::Bool(self.beep));
         obj.set_obj("hotwords", Json::Str(self.hotwords.clone()));
         obj.set_obj("snippets", Json::Str(self.snippets.clone()));
