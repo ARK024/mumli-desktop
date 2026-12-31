@@ -327,3 +327,8 @@ pub fn append_history(base: &Path, text: &str) {
     items.truncate(HISTORY_LIMIT);
     let _ = atomic_write_text(&path, &Json::Arr(items).to_json_string(true));
 }
+
+pub fn clear_history(base: &Path) {
+    let path = base.join("history.json");
+    let _ = atomic_write_text(&path, "[]\n");
+}

@@ -45,6 +45,7 @@ pub enum UiAction {
     CancelFile,
     CopyFile,
     CopyHistory(usize),
+    ClearHistory,
     SaveFileTxt,
     SaveFileSrt,
     SaveFileVtt,
@@ -243,6 +244,7 @@ pub struct UiState {
     pub settings: Settings,
     pub recording: bool,
     pub sleeping: bool,
+    pub mic_silent_warn: bool,
     pub elapsed_secs: u64,
     pub level: f32,
     pub target_title: String,
@@ -256,6 +258,7 @@ pub struct UiState {
     pub file_phase: String, // "idle" | "working" | "done" | "error"
     pub file_name: String,
     pub file_progress: f32,
+    pub file_meta: String,
     pub file_text: String,
     pub file_srt: String,
     pub file_vtt: String,
@@ -274,12 +277,14 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(settings: Settings) -> Self {
+        let dark = settings.dark;
         Self {
             tab: Tab::Live,
-            dark: true,
+            dark,
             settings,
             recording: false,
             sleeping: false,
+            mic_silent_warn: false,
             elapsed_secs: 0,
             level: 0.0,
             target_title: String::new(),
@@ -293,6 +298,7 @@ impl UiState {
             file_phase: "idle".into(),
             file_name: String::new(),
             file_progress: 0.0,
+            file_meta: String::new(),
             file_text: String::new(),
             file_srt: String::new(),
             file_vtt: String::new(),
@@ -788,13 +794,17 @@ impl UiState {
             true,
         );
 
-        let tgt_txt = if !self.recording && !self.engine_error.is_empty() {
+        let tgt_txt = if self.recording && self.mic_silent_warn {
+            "⚠ لا يُلتقط صوت من المايك — تأكد من عدم كتمه أو اختر مايك آخر من الإعدادات".to_string()
+        } else if !self.recording && !self.engine_error.is_empty() {
             self.engine_error.clone()
         } else if !self.target_title.is_empty() {
             format!("الهدف: {}  ·  حزمة: {}", self.target_title, self.app_profile)
         } else {
             "الهدف: أي تطبيق تركّز عليه (وورد، متصفح، واتساب، محرّر كود...)".into()
         };
+        let warn_tgt = (self.recording && self.mic_silent_warn)
+            || (!self.recording && !self.engine_error.is_empty());
         c.draw_text(
             &tgt_txt,
             info_x,
@@ -802,8 +812,10 @@ impl UiState {
             info_w,
             20.0,
             11.5,
-            !self.recording && !self.engine_error.is_empty(),
-            if !self.recording && !self.engine_error.is_empty() {
+            warn_tgt,
+            if self.recording && self.mic_silent_warn {
+                t.warn
+            } else if warn_tgt {
                 t.danger
             } else {
                 t.muted
@@ -887,7 +899,7 @@ impl UiState {
         let display_text = if is_placeholder {
             text_body.clone()
         } else {
-            slice_scrolled_text(&text_body, self.live_scroll, 380)
+            slice_scrolled_tail(&text_body, self.live_scroll, 380)
         };
         c.draw_text_wrapped(
             &display_text,
@@ -935,9 +947,9 @@ impl UiState {
         c.stroke_round_rect(pad, hy, cw, hh, 14.0, t.border, 1.0);
         c.draw_text(
             "آخر الإملاءات",
-            pad + 20.0,
+            pad + 120.0,
             hy + 10.0,
-            cw - 40.0,
+            cw - 140.0,
             22.0,
             13.0,
             true,
@@ -945,6 +957,30 @@ impl UiState {
             TextAlign::Right,
             true,
         );
+        if !self.history.is_empty() {
+            let clr_hov = self.is_hover(pad + 16.0, hy + 8.0, 74.0, 24.0);
+            c.fill_round_rect(
+                pad + 16.0,
+                hy + 8.0,
+                74.0,
+                24.0,
+                7.0,
+                if clr_hov { t.danger_soft } else { t.surface_2 },
+            );
+            c.draw_text(
+                "مسح السجل",
+                pad + 16.0,
+                hy + 8.0,
+                74.0,
+                24.0,
+                10.5,
+                false,
+                if clr_hov { t.danger } else { t.muted },
+                TextAlign::Center,
+                true,
+            );
+            self.push_hit(pad + 16.0, hy + 8.0, 74.0, 24.0, UiAction::ClearHistory);
+        }
         if self.history.is_empty() {
             c.draw_text(
                 "لا توجد إملاءات محفوظة بعد — ستظهر آخر 20 إملاءً هنا للنسخ السريع.",
@@ -1003,9 +1039,9 @@ impl UiState {
             c.stroke_round_rect(pad, oy, cw, oh, 16.0, t.border, 1.0);
             c.draw_text(
                 &format!("النتيجة — {}", self.file_name),
-                pad + 22.0,
+                pad + 260.0,
                 oy + 14.0,
-                cw - 44.0,
+                cw - 282.0,
                 24.0,
                 13.5,
                 true,
@@ -1013,6 +1049,20 @@ impl UiState {
                 TextAlign::Right,
                 true,
             );
+            if !self.file_meta.is_empty() {
+                c.draw_text(
+                    &self.file_meta,
+                    pad + 22.0,
+                    oy + 14.0,
+                    240.0,
+                    24.0,
+                    11.0,
+                    false,
+                    t.muted,
+                    TextAlign::Left,
+                    true,
+                );
+            }
             let shown_file = slice_scrolled_text(&self.file_text, self.file_scroll, 820);
             c.draw_text_wrapped(
                 &shown_file,
@@ -1504,6 +1554,23 @@ pub fn slice_scrolled_text(text: &str, scroll_lines: i32, window_chars: usize) -
     let actual_skip = skip.min(max_skip);
     let sliced: String = text.chars().skip(actual_skip).take(window_chars).collect();
     if actual_skip > 0 {
+        format!("…{}", sliced)
+    } else {
+        sliced
+    }
+}
+
+/// متابعة تلقائية لآخر الكلمات أثناء الإملاء الحي (0 = الأحدث، وكلما ارتفعت القيمة نرجع للوراء).
+pub fn slice_scrolled_tail(text: &str, scroll_back_steps: i32, window_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= window_chars {
+        return text.to_string();
+    }
+    let back = (scroll_back_steps.max(0) as usize) * 60;
+    let end = total.saturating_sub(back).max(window_chars.min(total));
+    let start = end.saturating_sub(window_chars);
+    let sliced: String = text.chars().skip(start).take(end - start).collect();
+    if start > 0 {
         format!("…{}", sliced)
     } else {
         sliced

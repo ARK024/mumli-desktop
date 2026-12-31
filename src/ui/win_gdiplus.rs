@@ -714,6 +714,7 @@ pub mod imp {
         initial: UiState,
         tx: Sender<UiAction>,
         drop_tx: Sender<std::path::PathBuf>,
+        start_minimized: bool,
     ) {
         let _ = UI_STATE.set(Mutex::new(initial));
         let _ = UI_TX.set(Mutex::new(Some(tx)));
@@ -778,7 +779,9 @@ pub mod imp {
             }
             DragAcceptFiles(hwnd, 1);
             let _ = UI_HWND.set(Mutex::new(hwnd as usize));
-            ShowWindow(hwnd, SW_SHOW);
+            if !start_minimized {
+                ShowWindow(hwnd, SW_SHOW);
+            }
 
             // إنشاء كبسولة Overlay العائمة غير السارقة للتركيز (WS_EX_NOACTIVATE | WS_EX_TOPMOST)
             let ov_cls = to_wide("MumliRsOverlayClass");

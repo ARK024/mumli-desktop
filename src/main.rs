@@ -427,10 +427,11 @@ fn run_windows_tray(args: Args) -> i32 {
     initial_ui.mics = win32::list_mic_devices();
     initial_ui.autostart = win32::is_autostart_enabled();
     initial_ui.history = storage::load_history(&ddir);
+    let start_min = settings.start_minimized;
     std::thread::Builder::new()
         .name("mumli-gui".into())
         .spawn(move || {
-            ui::win_gdiplus::run_window_loop(initial_ui, ui_tx, drop_tx);
+            ui::win_gdiplus::run_window_loop(initial_ui, ui_tx, drop_tx, start_min);
         })
         .expect("gui thread");
 
@@ -523,6 +524,7 @@ fn run_windows_tray(args: Args) -> i32 {
     let active_file_job = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut pending_actions: Vec<ui::UiAction> = Vec::new();
     let mut dropped_files: Vec<PathBuf> = Vec::new();
+    let mut in_batch_queue = false;
     let mut started_via_ptt = false;
     let mut last_ui_sync = Instant::now();
     let mut overlay_flash_until: Option<Instant> = None;
@@ -620,7 +622,10 @@ fn run_windows_tray(args: Args) -> i32 {
                     ui::win_gdiplus::update_state(|u| u.tab = tab);
                 }
                 ui::UiAction::ToggleTheme => {
-                    ui::win_gdiplus::update_state(|u| u.dark = !u.dark);
+                    settings.dark = !settings.dark;
+                    settings.save_patch();
+                    let d = settings.dark;
+                    ui::win_gdiplus::update_state(|u| u.dark = d);
                 }
                 ui::UiAction::ToggleRecording => {
                     if let Some(mic) = active_mic.take() {
@@ -642,6 +647,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         ui::win_gdiplus::update_state(|u| {
                             u.recording = false;
                             u.sleeping = false;
+                            u.mic_silent_warn = false;
                             u.level = 0.0;
                             u.elapsed_secs = 0;
                             u.partial_text.clear();
@@ -706,6 +712,7 @@ fn run_windows_tray(args: Args) -> i32 {
                                 ui::win_gdiplus::update_state(|u| {
                                     u.recording = true;
                                     u.sleeping = false;
+                                    u.mic_silent_warn = false;
                                     u.engine_error.clear();
                                     u.elapsed_secs = 0;
                                     u.level = 0.0;
@@ -742,6 +749,7 @@ fn run_windows_tray(args: Args) -> i32 {
                     ui::win_gdiplus::update_state(|u| {
                         u.recording = false;
                         u.sleeping = false;
+                        u.mic_silent_warn = false;
                         u.level = 0.0;
                         u.partial_text.clear();
                         u.overlay_flash.clear();
@@ -919,6 +927,13 @@ fn run_windows_tray(args: Args) -> i32 {
                         ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم نسخ الإملاء من السجل".into()));
                     }
                 }
+                ui::UiAction::ClearHistory => {
+                    storage::clear_history(&ddir);
+                    ui::win_gdiplus::update_state(|u| {
+                        u.history.clear();
+                        u.toast = Some("✓ تم مسح سجل الإملاءات".into());
+                    });
+                }
                 ui::UiAction::ScrollLive(delta) => {
                     ui::win_gdiplus::update_state(|u| {
                         u.live_scroll = (u.live_scroll + delta).max(0);
@@ -940,6 +955,7 @@ fn run_windows_tray(args: Args) -> i32 {
                 ui::UiAction::CancelFile => {
                     active_file_job.fetch_add(1, Ordering::SeqCst);
                     dropped_files.clear();
+                    in_batch_queue = false;
                     if let Some(c) = file_cancel.take() {
                         c.store(true, Ordering::Relaxed);
                     }
@@ -1042,9 +1058,15 @@ fn run_windows_tray(args: Args) -> i32 {
         // تشغيل مهام التفريغ بالتتابع (يدعم طابور سحب وإفلات عدة ملفات دفعة واحدة!)
         let file_busy = file_cancel.is_some();
         if !dropped_files.is_empty() && (!file_busy || dropped_files.len() == 1 && active_file_job.load(Ordering::SeqCst) == 0) {
+            if dropped_files.len() > 1 {
+                in_batch_queue = true;
+            }
             let path = dropped_files.remove(0);
             let remaining = dropped_files.len();
-            let batch_mode = remaining > 0;
+            let batch_mode = in_batch_queue;
+            if remaining == 0 {
+                in_batch_queue = false;
+            }
             if let Some(c) = file_cancel.take() {
                 c.store(true, Ordering::Relaxed);
             }
@@ -1079,6 +1101,7 @@ fn run_windows_tray(args: Args) -> i32 {
                 u.file_scroll = 0;
                 u.file_srt.clear();
                 u.file_vtt.clear();
+                u.file_meta.clear();
                 u.file_error.clear();
                 u.toast = None;
             });
@@ -1182,6 +1205,11 @@ fn run_windows_tray(args: Args) -> i32 {
                         Ok((text, segs)) => {
                             let srt = asr::format_srt(&segs);
                             let vtt = asr::format_vtt(&segs);
+                            let took_s = t_asr.elapsed().as_secs_f64();
+                            let dur_s = pcm.len() as f64 / SAMPLE_RATE as f64;
+                            let rtf = took_s / dur_s.max(0.001);
+                            let wc = text.split_whitespace().count();
+                            let meta = format!("{} كلمة · {:.1} ثانية · {:.2}x", wc, dur_s, rtf);
                             if batch_mode && !text.trim().is_empty() {
                                 let _ = std::fs::write(path_bg.with_extension("txt"), &text);
                                 if !srt.is_empty() {
@@ -1189,17 +1217,20 @@ fn run_windows_tray(args: Args) -> i32 {
                                 }
                             }
                             storage::log_line(&format!(
-                                "[file] اكتمل #{}: {} حرف · {} مقطع في {:.2}s",
+                                "[file] اكتمل #{}: {} حرف · {} مقطع في {:.2}s (RTF {:.2}x)",
                                 my_job,
                                 text.chars().count(),
                                 segs.len(),
-                                t_asr.elapsed().as_secs_f64()
+                                took_s,
+                                rtf
                             ));
                             if text.trim().is_empty() {
                                 fail_file("لم يُلتقط كلام واضح في الملف — تحقّق من اللغة المختارة ومستوى الصوت.".into());
                             } else {
-                                let toast_msg = if batch_mode {
+                                let toast_msg = if batch_mode && remaining > 0 {
                                     "✓ حُفظ TXT+SRT بجانب الملف — جارٍ التالي"
+                                } else if batch_mode {
+                                    "✓ اكتملت الدفعة وحُفظ TXT+SRT بجانب كل ملف"
                                 } else {
                                     "✓ اكتمل تفريغ الملف (TXT + SRT + VTT)"
                                 };
@@ -1207,6 +1238,7 @@ fn run_windows_tray(args: Args) -> i32 {
                                     u.file_phase = "done".into();
                                     u.file_progress = 1.0;
                                     u.file_error.clear();
+                                    u.file_meta = meta;
                                     u.file_text = text;
                                     u.file_srt = srt;
                                     u.file_vtt = vtt;
@@ -1304,12 +1336,16 @@ fn run_windows_tray(args: Args) -> i32 {
                         let mut current_lang = settings.lang.clone();
                         let mut logged_chunk = false;
                         let mut logged_ev = false;
+                        let mut heard_any_audio = false;
                         while active_mic.is_some() {
                             if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
                                 let lvl = calc_rms_level(&chunk);
+                                let peak = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                                if peak > 0.008 {
+                                    heard_any_audio = true;
+                                }
                                 if !logged_chunk {
                                     logged_chunk = true;
-                                    let peak = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
                                     storage::log_line(&format!(
                                         "[live] استُلمت أول حزمة: {} عيّنة rms_level={:.3} peak={:.4}",
                                         chunk.len(),
@@ -1403,10 +1439,12 @@ fn run_windows_tray(args: Args) -> i32 {
                                     }
                                 }
                                 let secs = rec_started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+                                let silent_warn = secs >= 3 && !heard_any_audio;
                                 let committed = router.typed_text.clone();
                                 let ram = win32::process_ram_mb();
                                 ui::win_gdiplus::update_state(|u| {
                                     u.level = lvl;
+                                    u.mic_silent_warn = silent_warn;
                                     u.elapsed_secs = secs;
                                     u.committed_text = committed;
                                     if let Some(p) = partial_opt {
@@ -1537,6 +1575,7 @@ fn run_windows_tray(args: Args) -> i32 {
                             ui::win_gdiplus::update_state(|u| {
                                 u.recording = false;
                                 u.sleeping = false;
+                                u.mic_silent_warn = false;
                                 u.level = 0.0;
                                 u.elapsed_secs = 0;
                                 u.committed_text = committed;
@@ -1623,6 +1662,7 @@ fn run_screenshots(out_dir: &Path) -> i32 {
             u.dark = true;
             u.file_phase = "done".into();
             u.file_name = "lecture_04.mp3".into();
+            u.file_meta = "42 كلمة · 182.4 ثانية · 0.03x".into();
             u.file_text = "مرحبا بكم في برنامج مُملي للكمبيوتر بنسخة Rust الجديدة. تم تفريغ هذا الملف مباشرة عبر Windows Media Foundation بدون الحاجة إلى ffmpeg، ويمكنك الآن حفظ النتيجة كملف نصي TXT أو كملف ترجمة SRT بتوقيتات دقيقة.".into();
             u.file_srt = "1\n00:00:00,000 --> 00:00:04,200\nمرحبا بكم في برنامج مُملي".into();
             u.file_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:04.200\nمرحبا بكم في برنامج مُملي".into();
@@ -1853,6 +1893,13 @@ mod tests {
         let scrolled = ui::slice_scrolled_text(&long, 3, 200);
         assert!(scrolled.starts_with('…'));
         assert!(scrolled.chars().count() <= 205);
+
+        let tail_src = format!("{}النهاية هنا", "بداية ".repeat(100));
+        let tail = ui::slice_scrolled_tail(&tail_src, 0, 120);
+        assert!(tail.starts_with('…'));
+        assert!(tail.ends_with("النهاية هنا"));
+        let tail_back = ui::slice_scrolled_tail(&tail_src, 3, 120);
+        assert!(!tail_back.ends_with("النهاية هنا"));
     }
 
     #[test]
