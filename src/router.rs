@@ -636,9 +636,10 @@ impl Router {
             self.arm_pending("", move |_r| meta_effect(k, v));
             return None;
         }
+        let clip = win32::clipboard_get_text();
         if let Some((_lbl, acts, _src)) =
             self.rules
-                .match_rule(&combined, title, &self.mode, &self.lang, true, None)
+                .match_rule(&combined, title, &self.mode, &self.lang, true, clip.as_deref())
         {
             self.cmd_buf.clear();
             let nd = self.notes_dir.clone();
@@ -688,9 +689,10 @@ impl Router {
             self.arm_pending(text, move |_r| meta_effect(k, v));
             return None;
         }
+        let clip = win32::clipboard_get_text();
         if let Some((_lbl, acts, _src)) =
             self.rules
-                .match_rule(text, title, &self.mode, &self.lang, false, None)
+                .match_rule(text, title, &self.mode, &self.lang, false, clip.as_deref())
         {
             let nd = self.notes_dir.clone();
             self.arm_pending(text, move |r| {
@@ -745,13 +747,19 @@ impl Router {
 
         let norm = normalize(text);
         if let Some((_, snip)) = self.snippets.iter().find(|(k, _)| *k == norm) {
-            let expanded = expand_placeholders(snip, None);
+            let clip = if snip.contains("{clipboard}") {
+                win32::clipboard_get_text()
+            } else {
+                None
+            };
+            let expanded = expand_placeholders(snip, clip.as_deref());
             self.write_text(&expanded);
             return None;
         }
+        let clip = win32::clipboard_get_text();
         if let Some((_lbl, acts, _src)) =
             self.rules
-                .match_rule(text, title, &self.mode, &self.lang, false, None)
+                .match_rule(text, title, &self.mode, &self.lang, false, clip.as_deref())
         {
             let nd = self.notes_dir.clone();
             self.arm_pending(text, move |r| {

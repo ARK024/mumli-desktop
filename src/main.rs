@@ -110,6 +110,10 @@ fn parse_args() -> Args {
                 args.selftest = true;
                 i += 1;
             }
+            "--version" | "-V" => {
+                println!("mumli {}", VERSION);
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(
                     "مُملي للكمبيوتر (Rust) v{}\n\
@@ -117,7 +121,8 @@ fn parse_args() -> Args {
                        mumli                                        تشغيل أيقونة شريط المهام والإملاء المباشر\n\
                        mumli --transcribe FILE [--format txt|srt|vtt] [--out FILE]  تفريغ ملف بدون واجهة\n\
                        mumli --batch DIR [--format txt|srt|vtt]     تفريغ كل ملفات الصوت/الفيديو في مجلد\n\
-                       mumli --selftest                             فحص ذاتي للمحرّك والأوامر",
+                       mumli --selftest                             فحص ذاتي للمحرّك والأوامر\n\
+                       mumli --version                              عرض رقم الإصدار",
                     VERSION
                 );
                 std::process::exit(0);
@@ -887,6 +892,16 @@ fn run_windows_tray(args: Args) -> i32 {
                         u.committed_text.clear();
                         u.partial_text.clear();
                     });
+                }
+                ui::UiAction::SaveLiveTxt => {
+                    let txt = router.typed_text.clone();
+                    if txt.trim().is_empty() {
+                        ui::win_gdiplus::update_state(|u| u.toast = Some("لا يوجد نص لحفظه بعد".into()));
+                    } else if let Some(dest) = win32::save_text_file_dialog("مُملي-إملاء.txt")
+                        && std::fs::write(&dest, &txt).is_ok()
+                    {
+                        ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم حفظ الإملاء .txt".into()));
+                    }
                 }
                 ui::UiAction::SetMode(m) => {
                     settings.mode = m.to_string();
@@ -2028,6 +2043,15 @@ mod tests {
         assert!(audio::is_media_file(Path::new("tests/sample_ar.mp3")));
         assert!(!audio::is_media_file(Path::new("README.md")));
         assert!(!audio::is_media_file(Path::new("Cargo.toml")));
+    }
+
+    #[test]
+    fn test_clipboard_placeholder_expansion() {
+        let out = storage::expand_placeholders("بحث: {clipboard} ({year})", Some("مُملي"));
+        assert!(out.starts_with("بحث: مُملي ("));
+        assert!(out.ends_with(')'));
+        let empty = storage::expand_placeholders("قيمة:{clipboard}", None);
+        assert_eq!(empty, "قيمة:");
     }
 
     #[test]

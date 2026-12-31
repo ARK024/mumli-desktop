@@ -32,6 +32,7 @@ pub enum UiAction {
     CopyLive,
     ReformatLive,
     ClearLive,
+    SaveLiveTxt,
     SetMode(&'static str),
     SetLang(&'static str),
     SetDialect(&'static str),
@@ -923,6 +924,8 @@ impl UiState {
         self.draw_primary_btn(c, bx, ab_y, 118.0, 34.0, Icon::Copy, "نسخ النص", t, UiAction::CopyLive);
         bx -= 128.0;
         self.draw_ghost_btn(c, bx, ab_y, 120.0, 34.0, Icon::Sparkle, "تنسيق ونسخ", t, UiAction::ReformatLive);
+        bx -= 100.0;
+        self.draw_ghost_btn(c, bx, ab_y, 92.0, 34.0, Icon::Save, "حفظ .txt", t, UiAction::SaveLiveTxt);
         bx -= 90.0;
         self.draw_ghost_btn(c, bx, ab_y, 82.0, 34.0, Icon::Trash, "مسح", t, UiAction::ClearLive);
 

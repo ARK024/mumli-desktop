@@ -258,6 +258,7 @@ pub mod imp {
         fn FindWindowW(cls: *const u16, title: *const u16) -> *mut c_void;
         fn OpenClipboard(hwnd: *mut c_void) -> i32;
         fn EmptyClipboard() -> i32;
+        fn GetClipboardData(fmt: u32) -> *mut c_void;
         fn SetClipboardData(fmt: u32, hmem: *mut c_void) -> *mut c_void;
         fn CloseClipboard() -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
@@ -329,6 +330,7 @@ pub mod imp {
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
     }
 
     #[link(name = "comdlg32")]
@@ -950,6 +952,39 @@ pub mod imp {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
+        }
+    }
+
+    pub fn clipboard_get_text() -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        const MAX_CLIP_BYTES: usize = 1024 * 1024;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let hmem = GetClipboardData(CF_UNICODETEXT);
+            if hmem.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let size = GlobalSize(hmem).min(MAX_CLIP_BYTES);
+            let max_u16 = size / 2;
+            if max_u16 == 0 {
+                CloseClipboard();
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u16;
+            let result = if !ptr.is_null() {
+                let slice = std::slice::from_raw_parts(ptr, max_u16);
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let s = String::from_utf16_lossy(&slice[..end]);
+                GlobalUnlock(hmem);
+                Some(s)
+            } else {
+                None
+            };
+            CloseClipboard();
+            result
         }
     }
 
@@ -1824,6 +1859,10 @@ pub fn shell_open(_target: &str) -> bool {
 }
 #[cfg(not(windows))]
 pub fn focus_existing_window(_class_name: &str) {}
+#[cfg(not(windows))]
+pub fn clipboard_get_text() -> Option<String> {
+    None
+}
 #[cfg(not(windows))]
 pub fn clipboard_set_text(_text: &str) -> bool {
     false

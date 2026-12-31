@@ -348,7 +348,12 @@ pub fn execute_user_actions(
 ) -> bool {
     let mut ok = true;
     for act in actions {
-        let expanded = expand_placeholders(act, None);
+        let clip = if act.contains("{clipboard}") {
+            win32::clipboard_get_text()
+        } else {
+            None
+        };
+        let expanded = expand_placeholders(act, clip.as_deref());
         let low = expanded.to_lowercase();
         if let Some(url) = expanded.get(4..).filter(|_| low.starts_with("url:")) {
             if !open_url(url) {
