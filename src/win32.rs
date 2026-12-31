@@ -1286,13 +1286,18 @@ pub mod imp {
         Mode(&'static str),
         Lang(&'static str),
         OpenWindow,
+        OpenCommands,
         OpenSettings,
         OpenNotes,
+        OpenLog,
+        ReloadConfig,
+        ToggleStartMinimized,
         Quit,
     }
 
     static TRAY_TX: OnceLock<Mutex<Option<Sender<TrayEvent>>>> = OnceLock::new();
     static TRAY_REC: AtomicBool = AtomicBool::new(false);
+    static TRAY_START_MIN: AtomicBool = AtomicBool::new(false);
     static TRAY_MODE: OnceLock<Mutex<&'static str>> = OnceLock::new();
     static TRAY_HOTKEY_REQ: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -1462,6 +1467,10 @@ pub mod imp {
                     109 => emit(TrayEvent::OpenWindow),
                     110 => emit(TrayEvent::OpenSettings),
                     111 => emit(TrayEvent::OpenNotes),
+                    113 => emit(TrayEvent::OpenCommands),
+                    114 => emit(TrayEvent::OpenLog),
+                    115 => emit(TrayEvent::ReloadConfig),
+                    116 => emit(TrayEvent::ToggleStartMinimized),
                     112 => emit(TrayEvent::Quit),
                     _ => {}
                 }
@@ -1500,8 +1509,19 @@ pub mod imp {
         add(MF_STRING, 105, "اللغة: English");
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
         add(MF_STRING, 109, "فتح النافذة الرئيسية");
+        add(MF_STRING, 113, "فتح أوامري المخصّصة (custom.mumli)");
         add(MF_STRING, 110, "فتح الإعدادات (settings.json)");
         add(MF_STRING, 111, "فتح الملاحظات (notes.txt)");
+        add(MF_STRING, 114, "فتح سجل التشخيص (mumli.log)");
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
+        add(MF_STRING, 115, "🔄 إعادة تحميل الأوامر والإعدادات");
+        let smin = TRAY_START_MIN.load(Ordering::Relaxed);
+        add(
+            MF_STRING | if smin { MF_CHECKED } else { 0 },
+            116,
+            "بدء مخفيًا في شريط المهام",
+        );
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
         add(MF_STRING, 112, "خروج");
 
         let mut pt = Point { x: 0, y: 0 };
@@ -1569,6 +1589,10 @@ pub mod imp {
             {
                 *g = mode;
             }
+        }
+
+        pub fn set_start_minimized(&self, on: bool) {
+            TRAY_START_MIN.store(on, Ordering::Relaxed);
         }
 
         pub fn notify(&self, title: &str, msg: &str) {

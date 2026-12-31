@@ -20,6 +20,7 @@ pub enum RouterSideEffect {
     StopDictation,
     ShowWindow,
     HideWindow,
+    ReloadConfig,
     GridUpdate(crate::mouse_grid::MouseGridState),
     Notify(String, String),
 }
@@ -77,6 +78,13 @@ impl Router {
             last_scroll: None,
             pending: None,
         }
+    }
+
+    pub fn reload_config(&mut self, settings: &Settings) {
+        self.rules.reload(true);
+        self.user_cmds = user_commands::parse_user_commands(&settings.user_commands);
+        self.snippets = storage::parse_snippets(&settings.snippets);
+        self.autofix = storage::parse_replacements(&settings.autofix);
     }
 
     pub fn reset_session(&mut self) {
@@ -304,7 +312,10 @@ impl Router {
             return Some(Some(RouterSideEffect::GridUpdate(self.grid.clone())));
         }
 
-        // --- إظهار/إخفاء نافذة مُملي ---
+        // --- إظهار/إخفاء نافذة مُملي وإعادة تحميل الأوامر ---
+        if hit(&["حدث الاوامر", "اعد تحميل الاوامر", "reload commands", "reload rules"]) {
+            return Some(Some(RouterSideEffect::ReloadConfig));
+        }
         if hit(&["افتح مملي", "اظهر مملي", "وريني مملي", "show mumli", "open mumli"]) {
             return Some(Some(RouterSideEffect::ShowWindow));
         }

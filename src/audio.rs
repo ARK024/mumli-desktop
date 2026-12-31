@@ -8,6 +8,19 @@ use std::process::Command;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 
+pub const MEDIA_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "m4a", "aac", "ogg", "flac", "opus", "wma", "3gp", "mp4", "mkv", "mov", "webm",
+    "wmv",
+];
+
+pub fn is_media_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| MEDIA_EXTENSIONS.iter().any(|&m| ext.eq_ignore_ascii_case(m)))
+}
+
 pub fn load_audio(path: &Path) -> Result<Vec<f32>, String> {
     if !path.is_file() {
         return Err(format!("الملف غير موجود: {}", path.display()));

@@ -63,6 +63,7 @@
 | تغيير لغة الكيبورد | `switch keyboard` | `Win+Space` |
 | سطح المكتب · صغر الكل | `show desktop` | `Win+D` |
 | افتح مملي / اخفي مملي | `show mumli` / `hide mumli` | إظهار / إخفاء نافذة مُملي |
+| حدث الأوامر / أعد تحميل الأوامر | `reload commands` / `reload rules` | إعادة تحميل `settings.json` و`commands/*.mumli` فورًا دون إعادة تشغيل |
 
 ## 4. الماوس، الميديا، والنظام
 

@@ -42,6 +42,7 @@ use router::{Router, RouterSideEffect};
 
 struct Args {
     transcribe: Option<PathBuf>,
+    batch: Option<PathBuf>,
     selftest: bool,
     screenshot_ui: Option<PathBuf>,
     lang: String,
@@ -55,6 +56,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         transcribe: None,
+        batch: None,
         selftest: false,
         screenshot_ui: None,
         lang: "ar".into(),
@@ -70,6 +72,10 @@ fn parse_args() -> Args {
         match raw[i].as_str() {
             "--transcribe" if i + 1 < raw.len() => {
                 args.transcribe = Some(PathBuf::from(&raw[i + 1]));
+                i += 2;
+            }
+            "--batch" if i + 1 < raw.len() => {
+                args.batch = Some(PathBuf::from(&raw[i + 1]));
                 i += 2;
             }
             "--screenshot-ui" if i + 1 < raw.len() => {
@@ -110,6 +116,7 @@ fn parse_args() -> Args {
                      الاستخدام:\n\
                        mumli                                        تشغيل أيقونة شريط المهام والإملاء المباشر\n\
                        mumli --transcribe FILE [--format txt|srt|vtt] [--out FILE]  تفريغ ملف بدون واجهة\n\
+                       mumli --batch DIR [--format txt|srt|vtt]     تفريغ كل ملفات الصوت/الفيديو في مجلد\n\
                        mumli --selftest                             فحص ذاتي للمحرّك والأوامر",
                     VERSION
                 );
@@ -217,6 +224,81 @@ fn run_cli(args: &Args, file: &Path) -> i32 {
         formatted
     );
     if text.trim().is_empty() { 1 } else { 0 }
+}
+
+fn run_batch(args: &Args, dir: &Path) -> i32 {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("❌ تعذّر فتح المجلد {}: {}", dir.display(), e);
+            return 1;
+        }
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| audio::is_media_file(p))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        eprintln!("لا توجد ملفات صوت أو فيديو في: {}", dir.display());
+        return 1;
+    }
+    let eng = match load_engine(&args.models, args.lib.as_deref(), &args.lang) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("❌ {}", e);
+            return 1;
+        }
+    };
+    let beam = effective_beam("fast", None);
+    let langs = resolve_langs(&args.lang, None);
+    let mut ok = 0usize;
+    let mut fail = 0usize;
+    for (i, path) in files.iter().enumerate() {
+        println!("[{}/{}] {}", i + 1, files.len(), path.display());
+        let pcm = match audio::load_audio(path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("  ✗ فشل فك الترميز: {}", e);
+                fail += 1;
+                continue;
+            }
+        };
+        let t0 = Instant::now();
+        match eng.transcribe_timed(&pcm, langs.as_deref(), beam, None, |_| {}) {
+            Ok((text, segs)) => {
+                let ext = match args.format.as_str() {
+                    "srt" => "srt",
+                    "vtt" => "vtt",
+                    _ => "txt",
+                };
+                let content = match ext {
+                    "srt" => asr::format_srt(&segs),
+                    "vtt" => asr::format_vtt(&segs),
+                    _ => text.clone(),
+                };
+                let dest = path.with_extension(ext);
+                if let Err(e) = std::fs::write(&dest, &content) {
+                    eprintln!("  ✗ فشل الحفظ: {}", e);
+                    fail += 1;
+                } else {
+                    println!(
+                        "  ✓ حُفظ {} ({} كلمة في {:.2}s)",
+                        dest.display(),
+                        text.split_whitespace().count(),
+                        t0.elapsed().as_secs_f64()
+                    );
+                    ok += 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("  ✗ فشل التفريغ: {}", e);
+                fail += 1;
+            }
+        }
+    }
+    println!("النتيجة النهائية: {}✓ · {}✗", ok, fail);
+    if fail == 0 { 0 } else { 1 }
 }
 
 fn run_selftest(args: &Args) -> i32 {
@@ -541,6 +623,7 @@ fn run_windows_tray(args: Args) -> i32 {
         });
     };
 
+    tray.set_start_minimized(settings.start_minimized);
     if !settings.seen {
         settings.seen = true;
         settings.save_patch();
@@ -605,8 +688,31 @@ fn run_windows_tray(args: Args) -> i32 {
                 win32::TrayEvent::Mode(m) => actions.push(ui::UiAction::SetMode(m)),
                 win32::TrayEvent::Lang(l) => actions.push(ui::UiAction::SetLang(l)),
                 win32::TrayEvent::OpenWindow => ui::win_gdiplus::show_window(),
+                win32::TrayEvent::OpenCommands => actions.push(ui::UiAction::OpenCommandsFile),
                 win32::TrayEvent::OpenSettings => actions.push(ui::UiAction::OpenSettingsFile),
                 win32::TrayEvent::OpenNotes => actions.push(ui::UiAction::OpenNotesFile),
+                win32::TrayEvent::OpenLog => {
+                    let p = ddir.join(storage::LOG_FILENAME);
+                    win32::shell_open(&p.to_string_lossy());
+                }
+                win32::TrayEvent::ReloadConfig => {
+                    settings = Settings::load();
+                    router.reload_config(&settings);
+                    tray.set_start_minimized(settings.start_minimized);
+                    refresh_ui_settings(&settings, Some("✓ أُعيد تحميل الإعدادات والأوامر"));
+                    tray.notify("مُملي", "أُعيد تحميل الإعدادات والأوامر المخصّصة");
+                }
+                win32::TrayEvent::ToggleStartMinimized => {
+                    settings.start_minimized = !settings.start_minimized;
+                    settings.save_patch();
+                    tray.set_start_minimized(settings.start_minimized);
+                    let msg = if settings.start_minimized {
+                        "سيبدأ مُملي مخفيًا في شريط المهام"
+                    } else {
+                        "ستُفتح نافذة مُملي عند التشغيل"
+                    };
+                    refresh_ui_settings(&settings, Some(msg));
+                }
                 win32::TrayEvent::Quit => {
                     if let Some(mic) = active_mic.take() {
                         mic.stop();
@@ -1405,6 +1511,12 @@ fn run_windows_tray(args: Args) -> i32 {
                                                 }
                                                 RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
                                                 RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
+                                                RouterSideEffect::ReloadConfig => {
+                                                    settings = Settings::load();
+                                                    router.reload_config(&settings);
+                                                    tray.set_start_minimized(settings.start_minimized);
+                                                    tray.notify("مُملي", "✓ أُعيد تحميل الأوامر والإعدادات");
+                                                }
                                                 RouterSideEffect::GridUpdate(gs) => {
                                                     let show = gs.active;
                                                     ui::win_gdiplus::update_state(|u| u.grid = gs);
@@ -1481,6 +1593,12 @@ fn run_windows_tray(args: Args) -> i32 {
                                     }
                                     RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
                                     RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
+                                    RouterSideEffect::ReloadConfig => {
+                                        settings = Settings::load();
+                                        router.reload_config(&settings);
+                                        tray.set_start_minimized(settings.start_minimized);
+                                        tray.notify("مُملي", "✓ أُعيد تحميل الأوامر والإعدادات");
+                                    }
                                     RouterSideEffect::GridUpdate(gs) => {
                                         let show = gs.active;
                                         ui::win_gdiplus::update_state(|u| u.grid = gs);
@@ -1720,6 +1838,8 @@ fn main() {
         }
     } else if args.selftest {
         run_selftest(&args)
+    } else if let Some(ref dir) = args.batch {
+        run_batch(&args, dir)
     } else if let Some(ref file) = args.transcribe {
         run_cli(&args, file)
     } else {
@@ -1900,6 +2020,14 @@ mod tests {
         assert!(tail.ends_with("النهاية هنا"));
         let tail_back = ui::slice_scrolled_tail(&tail_src, 3, 120);
         assert!(!tail_back.ends_with("النهاية هنا"));
+    }
+
+    #[test]
+    fn test_media_extension_detection() {
+        assert!(audio::is_media_file(Path::new("tests/sample_ar.wav")));
+        assert!(audio::is_media_file(Path::new("tests/sample_ar.mp3")));
+        assert!(!audio::is_media_file(Path::new("README.md")));
+        assert!(!audio::is_media_file(Path::new("Cargo.toml")));
     }
 
     #[test]
