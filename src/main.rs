@@ -471,6 +471,77 @@ fn calc_rms_level(samples: &[f32]) -> f32 {
 }
 
 #[cfg(windows)]
+fn apply_router_effect(
+    eff: RouterSideEffect,
+    settings: &mut Settings,
+    router: &mut Router,
+    tray: &win32::TrayHandle,
+    active_mic: &mut Option<win32::MicCapture>,
+    overlay_flash_until: &mut Option<Instant>,
+) -> bool {
+    match eff {
+        RouterSideEffect::SetMode(m) => {
+            settings.mode = m.into();
+            router.mode = m.into();
+            tray.set_mode(m);
+        }
+        RouterSideEffect::SetLang(l) => {
+            settings.lang = l.into();
+            router.lang = l.into();
+        }
+        RouterSideEffect::StopDictation => {
+            win32::mouse_release(false);
+            win32::mouse_release(true);
+            if let Some(mic) = active_mic.take() {
+                mic.stop();
+            }
+            tray.set_recording(false);
+            if settings.beep {
+                win32::play_chime(false);
+            }
+            return true;
+        }
+        RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
+        RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
+        RouterSideEffect::ReloadConfig => {
+            *settings = Settings::load();
+            router.reload_config(settings);
+            tray.set_start_minimized(settings.start_minimized);
+            tray.notify("مُملي", "✓ أُعيد تحميل الأوامر والإعدادات");
+        }
+        RouterSideEffect::GridUpdate(gs) => {
+            let show = gs.active;
+            ui::win_gdiplus::update_state(|u| u.grid = gs);
+            ui::win_gdiplus::set_grid_visible(show);
+        }
+        RouterSideEffect::Notify(t, m) => {
+            let sleeping = router.sleeping;
+            tray.set_visual(if sleeping {
+                win32::TrayVisual::Sleeping
+            } else {
+                win32::TrayVisual::Recording
+            });
+            let flash = if !m.is_empty() {
+                format!("{} — {}", t, m)
+            } else {
+                t.clone()
+            };
+            if !flash.is_empty() {
+                *overlay_flash_until = Some(Instant::now() + Duration::from_secs(2));
+                ui::win_gdiplus::update_state(|u| {
+                    u.sleeping = sleeping;
+                    u.overlay_flash = flash;
+                });
+            }
+            if !t.is_empty() {
+                tray.notify(&t, &m);
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
 fn run_windows_tray(args: Args) -> i32 {
     use std::sync::{
         Arc,
@@ -619,6 +690,7 @@ fn run_windows_tray(args: Args) -> i32 {
     let mut file_job_seq: u64 = 0;
     let active_file_job = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut pending_actions: Vec<ui::UiAction> = Vec::new();
+    let mut pending_tray_events: Vec<win32::TrayEvent> = Vec::new();
     let mut dropped_files: Vec<PathBuf> = Vec::new();
     let mut in_batch_queue = false;
     let mut started_via_ptt = false;
@@ -696,7 +768,11 @@ fn run_windows_tray(args: Args) -> i32 {
         while let Ok(p) = drop_rx.try_recv() {
             dropped_files.push(p);
         }
+        let mut tray_evs: Vec<win32::TrayEvent> = std::mem::take(&mut pending_tray_events);
         while let Ok(ev) = ev_rx.try_recv() {
+            tray_evs.push(ev);
+        }
+        for ev in tray_evs {
             match ev {
                 win32::TrayEvent::Toggle => actions.push(ui::UiAction::ToggleRecording),
                 win32::TrayEvent::Mode(m) => actions.push(ui::UiAction::SetMode(m)),
@@ -1496,6 +1572,7 @@ fn run_windows_tray(args: Args) -> i32 {
                         let mut logged_chunk = false;
                         let mut logged_ev = false;
                         let mut heard_any_audio = false;
+                        let mut cancelled_live = false;
                         while active_mic.is_some() {
                             if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
                                 let lvl = calc_rms_level(&chunk);
@@ -1539,66 +1616,17 @@ fn run_windows_tray(args: Args) -> i32 {
                                             ev.text.chars().count(),
                                             title
                                         ));
-                                        if let Some(eff) = router.handle_text(&ev.text, &title) {
-                                            match eff {
-                                                RouterSideEffect::SetMode(m) => {
-                                                    settings.mode = m.into();
-                                                    router.mode = m.into();
-                                                    tray.set_mode(m);
-                                                }
-                                                RouterSideEffect::SetLang(l) => {
-                                                    settings.lang = l.into();
-                                                    router.lang = l.into();
-                                                }
-                                                RouterSideEffect::StopDictation => {
-                                                    win32::mouse_release(false);
-                                                    win32::mouse_release(true);
-                                                    if let Some(mic) = active_mic.take() {
-                                                        mic.stop();
-                                                    }
-                                                    tray.set_recording(false);
-                                                    if settings.beep {
-                                                        win32::play_chime(false);
-                                                    }
-                                                    break;
-                                                }
-                                                RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
-                                                RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
-                                                RouterSideEffect::ReloadConfig => {
-                                                    settings = Settings::load();
-                                                    router.reload_config(&settings);
-                                                    tray.set_start_minimized(settings.start_minimized);
-                                                    tray.notify("مُملي", "✓ أُعيد تحميل الأوامر والإعدادات");
-                                                }
-                                                RouterSideEffect::GridUpdate(gs) => {
-                                                    let show = gs.active;
-                                                    ui::win_gdiplus::update_state(|u| u.grid = gs);
-                                                    ui::win_gdiplus::set_grid_visible(show);
-                                                }
-                                                RouterSideEffect::Notify(t, m) => {
-                                                    let sleeping = router.sleeping;
-                                                    tray.set_visual(if sleeping {
-                                                        win32::TrayVisual::Sleeping
-                                                    } else {
-                                                        win32::TrayVisual::Recording
-                                                    });
-                                                    let flash = if !m.is_empty() {
-                                                        format!("{} — {}", t, m)
-                                                    } else {
-                                                        t.clone()
-                                                    };
-                                                    if !flash.is_empty() {
-                                                        overlay_flash_until = Some(Instant::now() + Duration::from_secs(2));
-                                                        ui::win_gdiplus::update_state(|u| {
-                                                            u.sleeping = sleeping;
-                                                            u.overlay_flash = flash;
-                                                        });
-                                                    }
-                                                    if !t.is_empty() {
-                                                        tray.notify(&t, &m);
-                                                    }
-                                                }
-                                            }
+                                        if let Some(eff) = router.handle_text(&ev.text, &title)
+                                            && apply_router_effect(
+                                                eff,
+                                                &mut settings,
+                                                &mut router,
+                                                &tray,
+                                                &mut active_mic,
+                                                &mut overlay_flash_until,
+                                            )
+                                        {
+                                            break;
                                         }
                                         partial_opt = Some(String::new());
                                     }
@@ -1637,44 +1665,23 @@ fn run_windows_tray(args: Args) -> i32 {
                                     overlay_flash_until = None;
                                 }
                             }
-                            if let Some(eff) = router.tick() {
-                                match eff {
-                                    RouterSideEffect::SetMode(m) => {
-                                        settings.mode = m.into();
-                                        router.mode = m.into();
-                                        tray.set_mode(m);
-                                    }
-                                    RouterSideEffect::SetLang(l) => {
-                                        settings.lang = l.into();
-                                        router.lang = l.into();
-                                    }
-                                    RouterSideEffect::StopDictation => {
-                                        win32::mouse_release(false);
-                                        win32::mouse_release(true);
-                                        if let Some(mic) = active_mic.take() {
-                                            mic.stop();
-                                        }
-                                        tray.set_recording(false);
-                                        break;
-                                    }
-                                    RouterSideEffect::ShowWindow => ui::win_gdiplus::show_window(),
-                                    RouterSideEffect::HideWindow => ui::win_gdiplus::hide_window(),
-                                    RouterSideEffect::ReloadConfig => {
-                                        settings = Settings::load();
-                                        router.reload_config(&settings);
-                                        tray.set_start_minimized(settings.start_minimized);
-                                        tray.notify("مُملي", "✓ أُعيد تحميل الأوامر والإعدادات");
-                                    }
-                                    RouterSideEffect::GridUpdate(gs) => {
-                                        let show = gs.active;
-                                        ui::win_gdiplus::update_state(|u| u.grid = gs);
-                                        ui::win_gdiplus::set_grid_visible(show);
-                                    }
-                                    RouterSideEffect::Notify(t, m) => tray.notify(&t, &m),
-                                }
+                            if let Some(eff) = router.tick()
+                                && apply_router_effect(
+                                    eff,
+                                    &mut settings,
+                                    &mut router,
+                                    &tray,
+                                    &mut active_mic,
+                                    &mut overlay_flash_until,
+                                )
+                            {
+                                break;
                             }
                             while let Ok(a) = ui_rx.try_recv() {
                                 if matches!(a, ui::UiAction::ToggleRecording | ui::UiAction::CancelRecording) {
+                                    if matches!(a, ui::UiAction::CancelRecording) {
+                                        cancelled_live = true;
+                                    }
                                     if let Some(mic) = active_mic.take() {
                                         mic.stop();
                                     }
@@ -1710,12 +1717,16 @@ fn run_windows_tray(args: Args) -> i32 {
                                     }
                                     win32::TrayEvent::OpenWindow => ui::win_gdiplus::show_window(),
                                     win32::TrayEvent::Quit => {
+                                        cancelled_live = true;
                                         if let Some(mic) = active_mic.take() {
                                             mic.stop();
                                         }
                                         running = false;
                                     }
-                                    _ => {}
+                                    other => {
+                                        // عدم تجاهل أحداث القائمة الأخرى أثناء التسجيل الحيّ
+                                        pending_tray_events.push(other);
+                                    }
                                 }
                             }
                             if router.mode != current_mode || settings.lang != current_lang {
@@ -1736,10 +1747,13 @@ fn run_windows_tray(args: Args) -> i32 {
                                 break;
                             }
                         }
-                        // تصريف آخر ما تبقّى من المحرّك قبل إغلاق الجلسة
-                        for ev in sess.finish() {
-                            if ev.kind == "commit" && !ev.text.is_empty() {
-                                router.write_text(&ev.text);
+                        // تصريف آخر ما تبقّى من المحرّك قبل إغلاق الجلسة (ما عدا عند الإلغاء أو الإغلاق)
+                        let tail = sess.finish();
+                        if !cancelled_live {
+                            for ev in tail {
+                                if ev.kind == "commit" && !ev.text.is_empty() {
+                                    router.write_text(&ev.text);
+                                }
                             }
                         }
                         if active_mic.is_none() {
