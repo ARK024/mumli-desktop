@@ -11,7 +11,7 @@ pub mod imp {
     use std::sync::{Mutex, OnceLock};
 
     use crate::ui::{Canvas, Color, TextAlign, UiAction, UiState, WIN_H, WIN_W};
-    use crate::win32::imp::{DispatchMessageW, GetMessageW, Msg, TranslateMessage};
+    use crate::win32::imp::{DispatchMessageW, GetCursorPos, GetMessageW, Msg, Point, TranslateMessage};
 
     const SMOOTHING_ANTI_ALIAS: i32 = 4;
     const TEXT_CLEAR_TYPE: i32 = 5;
@@ -24,6 +24,7 @@ pub mod imp {
     const WM_CLOSE: u32 = 0x0010;
     const WM_SETICON: u32 = 0x0080;
     const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_MOUSEWHEEL: u32 = 0x020A;
     const WM_DROPFILES: u32 = 0x0233;
@@ -36,12 +37,15 @@ pub mod imp {
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const SW_SHOW: i32 = 5;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_HIDE: i32 = 0;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
-    const OVERLAY_W: i32 = 340;
-    const OVERLAY_H: i32 = 46;
+    const OVERLAY_W: i32 = 236;
+    const OVERLAY_H: i32 = 34;
 
     #[repr(C)]
     struct GdiplusStartupInput {
@@ -179,6 +183,18 @@ pub mod imp {
         fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetLayeredWindowAttributes(hwnd: *mut c_void, key: u32, alpha: u8, flags: u32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseCapture() -> i32;
         fn SetWindowRgn(hwnd: *mut c_void, hrgn: *mut c_void, redraw: i32) -> i32;
     }
 
@@ -623,6 +639,8 @@ pub mod imp {
         }
     }
 
+    static OV_DRAG: Mutex<(bool, i32, i32, i32, i32)> = Mutex::new((false, 0, 0, 0, 0));
+
     unsafe extern "system" fn overlay_wndproc(
         hwnd: *mut c_void,
         msg: u32,
@@ -630,6 +648,74 @@ pub mod imp {
         lp: isize,
     ) -> isize {
         match msg {
+            WM_LBUTTONDOWN => {
+                unsafe {
+                    let mut cur = Point { x: 0, y: 0 };
+                    let mut rc: Rect = zeroed();
+                    if GetCursorPos(&mut cur) != 0 && GetWindowRect(hwnd, &mut rc) != 0 {
+                        if let Ok(mut d) = OV_DRAG.lock() {
+                            *d = (true, cur.x, cur.y, rc.left, rc.top);
+                        }
+                        SetCapture(hwnd);
+                    }
+                }
+                0
+            }
+            WM_MOUSEMOVE => {
+                let drag_to = OV_DRAG.lock().ok().and_then(|d| {
+                    if d.0 {
+                        let mut cur = Point { x: 0, y: 0 };
+                        if unsafe { GetCursorPos(&mut cur) } != 0 {
+                            Some((d.3 + (cur.x - d.1), d.4 + (cur.y - d.2)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some((nx, ny)) = drag_to {
+                    let scr_w = unsafe { GetSystemMetrics(0) }.max(320);
+                    let scr_h = unsafe { GetSystemMetrics(1) }.max(240);
+                    let cx = nx.clamp(0, (scr_w - OVERLAY_W).max(0));
+                    let cy = ny.clamp(0, (scr_h - OVERLAY_H).max(0));
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            cx,
+                            cy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let was_dragging = OV_DRAG
+                    .lock()
+                    .ok()
+                    .map(|mut d| {
+                        let w = d.0;
+                        d.0 = false;
+                        w
+                    })
+                    .unwrap_or(false);
+                if was_dragging {
+                    unsafe { ReleaseCapture() };
+                    let mut rc: Rect = unsafe { zeroed() };
+                    if unsafe { GetWindowRect(hwnd, &mut rc) } != 0
+                        && let Some(tm) = UI_TX.get()
+                        && let Ok(g) = tm.lock()
+                        && let Some(tx) = g.as_ref()
+                    {
+                        let _ = tx.send(UiAction::OverlayMoved(rc.left, rc.top));
+                    }
+                }
+                0
+            }
             WM_PAINT => {
                 unsafe {
                     let mut ps: PaintStruct = zeroed();
@@ -804,8 +890,22 @@ pub mod imp {
             };
             if RegisterClassW(&ov_wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
                 let scr_w = GetSystemMetrics(0).max(800);
-                let ov_x = (scr_w - OVERLAY_W) / 2;
-                let ov_y = 22;
+                let scr_h = GetSystemMetrics(1).max(600);
+                let (saved_x, saved_y) = UI_STATE
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .map(|st| (st.settings.overlay_x, st.settings.overlay_y))
+                    .unwrap_or((-1, -1));
+                let ov_x = if saved_x >= 0 && saved_x <= scr_w - OVERLAY_W {
+                    saved_x
+                } else {
+                    (scr_w - OVERLAY_W) / 2
+                };
+                let ov_y = if saved_y >= 0 && saved_y <= scr_h - OVERLAY_H {
+                    saved_y
+                } else {
+                    18
+                };
                 let ov_hwnd = CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
                     ov_cls.as_ptr(),
@@ -821,7 +921,7 @@ pub mod imp {
                     std::ptr::null_mut(),
                 );
                 if !ov_hwnd.is_null() {
-                    let rgn = CreateRoundRectRgn(0, 0, OVERLAY_W + 1, OVERLAY_H + 1, 22, 22);
+                    let rgn = CreateRoundRectRgn(0, 0, OVERLAY_W + 1, OVERLAY_H + 1, 17, 17);
                     if !rgn.is_null() {
                         SetWindowRgn(ov_hwnd, rgn, 1);
                     }

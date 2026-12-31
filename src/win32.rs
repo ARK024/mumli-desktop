@@ -55,6 +55,7 @@ pub mod imp {
     const MF_CHECKED: u32 = 8;
     const TPM_RIGHTBUTTON: u32 = 2;
     const TPM_RETURNCMD: u32 = 0x100;
+    const TPM_LEFTBUTTON: u32 = 0;
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
     const MOD_ALT: u32 = 1;
@@ -274,7 +275,7 @@ pub mod imp {
         fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn LockWorkStation() -> i32;
         fn mouse_event(dw_flags: u32, dx: i32, dy: i32, dw_data: i32, dw_extra: usize);
-        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        pub fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
@@ -330,6 +331,7 @@ pub mod imp {
         fn GetCurrentThreadId() -> u32;
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentProcess() -> *mut c_void;
+        fn GetTickCount64() -> u64;
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
         fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
@@ -1084,7 +1086,78 @@ pub mod imp {
         res: EditDialogResult,
         aliases_hwnd: *mut c_void,
         actions_hwnd: *mut c_void,
+        capture_btn_hwnd: *mut c_void,
+        capturing: bool,
         single_input: bool,
+    }
+
+    fn is_vk_down(vk: i32) -> bool {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetAsyncKeyState(vkey: i32) -> i16;
+        }
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    fn vk_to_key_name(vk: usize) -> Option<String> {
+        let s = match vk {
+            0x08 => "backspace",
+            0x09 => "tab",
+            0x0D => "enter",
+            0x13 => "pause",
+            0x1B => "esc",
+            0x20 => "space",
+            0x21 => "pgup",
+            0x22 => "pgdn",
+            0x23 => "end",
+            0x24 => "home",
+            0x25 => "left",
+            0x26 => "up",
+            0x27 => "right",
+            0x28 => "down",
+            0x2C => "printscr",
+            0x2D => "insert",
+            0x2E => "delete",
+            0x30..=0x39 => return Some(((vk as u8) as char).to_string()),
+            0x41..=0x5A => return Some((((vk as u8) + 32) as char).to_string()),
+            0x70..=0x7B => return Some(format!("f{}", vk - 0x6F)),
+            0xBA => ";",
+            0xBB => "plus",
+            0xBC => ",",
+            0xBD => "minus",
+            0xBE => ".",
+            0xBF => "/",
+            0xC0 => "`",
+            0xDB => "[",
+            0xDC => "\\",
+            0xDD => "]",
+            0xDE => "'",
+            _ => return None,
+        };
+        Some(s.to_string())
+    }
+
+    fn format_captured_chord(vk: usize) -> Option<String> {
+        // تجاهل مفاتيح التعديل وحدها أثناء الانتظار حتى يضغط المستخدم الزر الفعلي
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            return None;
+        }
+        let key = vk_to_key_name(vk)?;
+        let mut parts: Vec<String> = Vec::new();
+        if is_vk_down(0x11) {
+            parts.push("ctrl".into());
+        }
+        if is_vk_down(0x12) {
+            parts.push("alt".into());
+        }
+        if is_vk_down(0x10) {
+            parts.push("shift".into());
+        }
+        if is_vk_down(0x5B) || is_vk_down(0x5C) {
+            parts.push("win".into());
+        }
+        parts.push(key);
+        Some(format!("@{}", parts.join("+")))
     }
 
     unsafe fn read_ctrl_text(hwnd: *mut c_void) -> String {
@@ -1116,6 +1189,7 @@ pub mod imp {
         const ID_DISABLE: usize = 102;
         const ID_RESET: usize = 103;
         const ID_CANCEL: usize = 104;
+        const ID_CAPTURE: usize = 105;
 
         unsafe {
             if msg == WM_COMMAND {
@@ -1124,6 +1198,17 @@ pub mod imp {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     match id {
+                        ID_CAPTURE => {
+                            st.capturing = !st.capturing;
+                            let lbl = if st.capturing {
+                                "اضغط الزر الآن..."
+                            } else {
+                                "التقط زر"
+                            };
+                            SetWindowTextW(st.capture_btn_hwnd, to_wide(lbl).as_ptr());
+                            SetFocus(hwnd);
+                            return 0;
+                        }
                         ID_SAVE => {
                             let aliases = read_ctrl_text(st.aliases_hwnd);
                             let actions = if st.single_input {
@@ -1244,7 +1329,7 @@ pub mod imp {
             CreateWindowExW(
                 WS_EX_RTLREADING,
                 st_cls.as_ptr(),
-                to_wide("الإجراء / الاختصار (مثال: @ctrl+c | url:https://... | نص عادي):").as_ptr(),
+                to_wide("الإجراء / الاختصار (أو اضغط «التقط زر» ثم اضغط المفتاح مباشرةً):").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 20, 82, 464, 22, hwnd, std::ptr::null_mut(), hinst, std::ptr::null_mut(),
             );
@@ -1253,7 +1338,14 @@ pub mod imp {
                 ed_cls.as_ptr(),
                 to_wide(initial_actions).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                20, 108, 464, 28, hwnd, 12 as *mut c_void, hinst, std::ptr::null_mut(),
+                20, 108, 344, 28, hwnd, 12 as *mut c_void, hinst, std::ptr::null_mut(),
+            );
+            let capture_btn_hwnd = CreateWindowExW(
+                0,
+                bt_cls.as_ptr(),
+                to_wide("التقط زر").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                372, 108, 112, 28, hwnd, 105 as *mut c_void, hinst, std::ptr::null_mut(),
             );
 
             CreateWindowExW(
@@ -1286,6 +1378,8 @@ pub mod imp {
                 res: EditDialogResult::Cancel,
                 aliases_hwnd,
                 actions_hwnd,
+                capture_btn_hwnd,
+                capturing: false,
                 single_input: false,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut EditDlgState) as isize);
@@ -1293,6 +1387,20 @@ pub mod imp {
 
             let mut msg: Msg = zeroed();
             while !state.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                // التقاط أي زر أو اختصار من الكيبورد مباشرةً (WM_KEYDOWN / WM_SYSKEYDOWN)
+                if state.capturing && (msg.message == 0x0100 || msg.message == 0x0104) {
+                    if msg.w_param == 0x1B && !is_vk_down(0x11) && !is_vk_down(0x12) && !is_vk_down(0x10) {
+                        state.capturing = false;
+                        SetWindowTextW(capture_btn_hwnd, to_wide("التقط زر").as_ptr());
+                        continue;
+                    }
+                    if let Some(chord) = format_captured_chord(msg.w_param) {
+                        SetWindowTextW(actions_hwnd, to_wide(&chord).as_ptr());
+                        state.capturing = false;
+                        SetWindowTextW(capture_btn_hwnd, to_wide("التقط زر").as_ptr());
+                    }
+                    continue;
+                }
                 if msg.message == 0x0100 && msg.w_param == 0x0D {
                     // Enter = حفظ
                     PostMessageW(hwnd, WM_COMMAND, 101, 0);
@@ -1306,7 +1414,7 @@ pub mod imp {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let _ = (GetParent, GetDlgItem, SetWindowTextW);
+            let _ = (GetParent, GetDlgItem);
             state.res
         }
     }
@@ -1384,6 +1492,8 @@ pub mod imp {
                 res: EditDialogResult::Cancel,
                 aliases_hwnd: ed,
                 actions_hwnd: std::ptr::null_mut(),
+                capture_btn_hwnd: std::ptr::null_mut(),
+                capturing: false,
                 single_input: true,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut EditDlgState) as isize);
@@ -1828,14 +1938,23 @@ pub mod imp {
                 0
             }
             TRAY_CB_MSG => {
+                use std::sync::atomic::AtomicU64;
+                static LAST_LCLICK_MS: AtomicU64 = AtomicU64::new(0);
                 let ev = (lp & 0xFFFF) as u32;
+                let now_ms = unsafe { GetTickCount64() };
                 if ev == WM_LBUTTONUP {
+                    LAST_LCLICK_MS.store(now_ms, Ordering::Relaxed);
                     emit(TrayEvent::Toggle);
                 } else if ev == WM_RBUTTONUP {
-                    unsafe { show_tray_menu(hwnd) };
+                    // تجاهل أي رسالة يمين شبحية تصل مباشرة بعد نقرة يسار (تاتش باد / ويندوز)
+                    let prev = LAST_LCLICK_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) > 450 {
+                        unsafe { show_tray_menu(hwnd) };
+                    }
                 }
                 0
             }
+            0x007B => 0, // WM_CONTEXTMENU — نتحكّم بالقائمة يدويًا عند WM_RBUTTONUP فقط
             WM_COMMAND => {
                 let cmd = (wp & 0xFFFF) as u32;
                 match cmd {
@@ -1909,7 +2028,7 @@ pub mod imp {
         unsafe {
             GetCursorPos(&mut pt);
             SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, std::ptr::null());
+            let cmd = TrackPopupMenu(menu, TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, std::ptr::null());
             DestroyMenu(menu);
             PostMessageW(hwnd, WM_NULL, 0, 0);
             if cmd != 0 {

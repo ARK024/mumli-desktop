@@ -83,6 +83,8 @@ pub struct Settings {
     pub start_minimized: bool,
     pub auto_copy_file: bool,
     pub noise_suppress: bool,
+    pub overlay_x: i32,
+    pub overlay_y: i32,
     pub hotwords: String,
     pub snippets: String,
     pub user_commands: String,
@@ -105,6 +107,8 @@ impl Default for Settings {
             start_minimized: false,
             auto_copy_file: false,
             noise_suppress: true,
+            overlay_x: -1,
+            overlay_y: -1,
             hotwords: String::new(),
             snippets: String::new(),
             user_commands: String::new(),
@@ -166,6 +170,12 @@ impl Settings {
         if let Some(v) = j.get("noise_suppress").and_then(Json::as_bool) {
             s.noise_suppress = v;
         }
+        if let Some(v) = j.get("overlay_x").and_then(Json::as_f64) {
+            s.overlay_x = v as i32;
+        }
+        if let Some(v) = j.get("overlay_y").and_then(Json::as_f64) {
+            s.overlay_y = v as i32;
+        }
         if let Some(v) = j.get("hotwords").and_then(Json::as_str) {
             s.hotwords = v.trim().to_string();
         }
@@ -205,6 +215,8 @@ impl Settings {
         obj.set_obj("start_minimized", Json::Bool(self.start_minimized));
         obj.set_obj("auto_copy_file", Json::Bool(self.auto_copy_file));
         obj.set_obj("noise_suppress", Json::Bool(self.noise_suppress));
+        obj.set_obj("overlay_x", Json::Num(self.overlay_x as f64));
+        obj.set_obj("overlay_y", Json::Num(self.overlay_y as f64));
         obj.set_obj("hotwords", Json::Str(self.hotwords.clone()));
         obj.set_obj("snippets", Json::Str(self.snippets.clone()));
         obj.set_obj("user_commands", Json::Str(self.user_commands.clone()));

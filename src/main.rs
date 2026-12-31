@@ -1202,8 +1202,20 @@ fn run_windows_tray(args: Args) -> i32 {
                     storage::clear_history(&ddir);
                     ui::win_gdiplus::update_state(|u| {
                         u.history.clear();
+                        u.history_scroll = 0;
                         u.toast = Some("✓ تم مسح سجل الإملاءات".into());
                     });
+                }
+                ui::UiAction::ScrollHistory(delta) => {
+                    ui::win_gdiplus::update_state(|u| {
+                        let max_hs = u.history.len().saturating_sub(2) as i32;
+                        u.history_scroll = ((u.history_scroll as i32) + delta).clamp(0, max_hs) as usize;
+                    });
+                }
+                ui::UiAction::OverlayMoved(ox, oy) => {
+                    settings.overlay_x = ox;
+                    settings.overlay_y = oy;
+                    settings.save_patch();
                 }
                 ui::UiAction::ScrollLive(delta) => {
                     ui::win_gdiplus::update_state(|u| {
@@ -1865,19 +1877,125 @@ fn run_windows_tray(args: Args) -> i32 {
                                 break;
                             }
                             while let Ok(a) = ui_rx.try_recv() {
-                                if matches!(a, ui::UiAction::ToggleRecording | ui::UiAction::CancelRecording) {
-                                    if matches!(a, ui::UiAction::CancelRecording) {
-                                        cancelled_live = true;
+                                match a {
+                                    ui::UiAction::ToggleRecording | ui::UiAction::CancelRecording => {
+                                        if matches!(a, ui::UiAction::CancelRecording) {
+                                            cancelled_live = true;
+                                        }
+                                        if let Some(mic) = active_mic.take() {
+                                            mic.stop();
+                                        }
+                                        tray.set_recording(false);
+                                        if matches!(a, ui::UiAction::ToggleRecording) && settings.beep {
+                                            win32::play_chime(false);
+                                        }
                                     }
-                                    if let Some(mic) = active_mic.take() {
-                                        mic.stop();
+                                    // معالجة فورية للتنقّل والتمرير والثيم أثناء الإملاء المباشر بلا تجميد!
+                                    ui::UiAction::SwitchTab(tab) => {
+                                        ui::win_gdiplus::update_state(|u| u.tab = tab);
                                     }
-                                    tray.set_recording(false);
-                                    if matches!(a, ui::UiAction::ToggleRecording) && settings.beep {
-                                        win32::play_chime(false);
+                                    ui::UiAction::ToggleTheme => {
+                                        settings.dark = !settings.dark;
+                                        settings.save_patch();
+                                        let dark = settings.dark;
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.dark = dark;
+                                            u.settings.dark = dark;
+                                        });
                                     }
-                                } else {
-                                    pending_actions.push(a);
+                                    ui::UiAction::ScrollGuide(delta) => {
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.guide_scroll = (u.guide_scroll + delta).max(0);
+                                        });
+                                    }
+                                    ui::UiAction::ScrollHistory(delta) => {
+                                        ui::win_gdiplus::update_state(|u| {
+                                            let max_hs = u.history.len().saturating_sub(2) as i32;
+                                            u.history_scroll = ((u.history_scroll as i32) + delta).clamp(0, max_hs) as usize;
+                                        });
+                                    }
+                                    ui::UiAction::ScrollLive(delta) => {
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.live_scroll = (u.live_scroll + delta).max(0);
+                                        });
+                                    }
+                                    ui::UiAction::ScrollFile(delta) => {
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.file_scroll = (u.file_scroll + delta).max(0);
+                                        });
+                                    }
+                                    ui::UiAction::SetGuideCategory(cat) => {
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.guide_category = cat;
+                                            u.guide_scroll = 0;
+                                        });
+                                    }
+                                    ui::UiAction::ClearGuideSearch => {
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.guide_query.clear();
+                                            u.guide_scroll = 0;
+                                        });
+                                    }
+                                    ui::UiAction::OverlayMoved(ox, oy) => {
+                                        settings.overlay_x = ox;
+                                        settings.overlay_y = oy;
+                                        settings.save_patch();
+                                    }
+                                    ui::UiAction::ToggleNoiseSuppress => {
+                                        settings.noise_suppress = !settings.noise_suppress;
+                                        settings.save_patch();
+                                        let ns = settings.noise_suppress;
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.settings.noise_suppress = ns;
+                                            u.toast = Some(if ns {
+                                                "✓ تم تفعيل إلغاء الضوضاء".into()
+                                            } else {
+                                                "تم إيقاف إلغاء الضوضاء".into()
+                                            });
+                                        });
+                                    }
+                                    ui::UiAction::ToggleBeep => {
+                                        settings.beep = !settings.beep;
+                                        settings.save_patch();
+                                        let bp = settings.beep;
+                                        ui::win_gdiplus::update_state(|u| u.settings.beep = bp);
+                                    }
+                                    ui::UiAction::CopyLive => {
+                                        let txt = router.typed_text.clone();
+                                        if !txt.is_empty() && win32::clipboard_set_text(&txt) {
+                                            ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم نسخ النص".into()));
+                                        }
+                                    }
+                                    ui::UiAction::ClearLive => {
+                                        router.typed_text.clear();
+                                        router.typed_chars = 0;
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.committed_text.clear();
+                                            u.partial_text.clear();
+                                        });
+                                    }
+                                    ui::UiAction::CopyHistory(idx) => {
+                                        let mut picked = String::new();
+                                        ui::win_gdiplus::update_state(|u| {
+                                            if let Some((_, t)) = u.history.get(idx) {
+                                                picked = t.clone();
+                                            }
+                                        });
+                                        if !picked.is_empty() && win32::clipboard_set_text(&picked) {
+                                            ui::win_gdiplus::update_state(|u| u.toast = Some("✓ تم نسخ الإملاء من السجل".into()));
+                                        }
+                                    }
+                                    ui::UiAction::ClearHistory => {
+                                        storage::clear_history(&ddir);
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.history.clear();
+                                            u.history_scroll = 0;
+                                            u.toast = Some("✓ تم مسح سجل الإملاءات".into());
+                                        });
+                                    }
+                                    other => {
+                                        pending_actions.push(other);
+                                    }
                                 }
                             }
                             while let Ok(ev) = ev_rx.try_recv() {
@@ -2011,6 +2129,8 @@ fn run_screenshots(out_dir: &Path) -> i32 {
     st.history = vec![
         ("14:32".into(), "مرحبا بكم في برنامج مُملي للكمبيوتر بنسخة Rust الجديدة".into()),
         ("14:28".into(), "تحديد الكل ثم نسخ ثم لصق في الملف الجديد".into()),
+        ("14:20".into(), "ارقام — تم الضغط على زر إرسال في المتصفح".into()),
+        ("14:11".into(), "ملاحظة: مراجعة تقرير المشروع صباح الغد".into()),
     ];
 
     let shots: Vec<(&str, Box<dyn FnOnce(&mut ui::UiState)>)> = vec![

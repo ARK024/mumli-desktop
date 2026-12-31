@@ -56,6 +56,8 @@ pub enum UiAction {
     ScrollLive(i32),
     ScrollFile(i32),
     ScrollGuide(i32),
+    ScrollHistory(i32),
+    OverlayMoved(i32, i32),
     SetGuideCategory(&'static str),
     PromptGuideSearch,
     ClearGuideSearch,
@@ -285,6 +287,7 @@ pub struct UiState {
     pub guide_scroll: i32,
     pub guide_items: Vec<crate::catalog::CatalogItem>,
     pub history: Vec<(String, String)>,
+    pub history_scroll: usize,
     pub hover: Option<(f64, f64)>,
     pub toast: Option<String>,
     pub hits: Vec<HitBox>,
@@ -330,6 +333,7 @@ impl UiState {
             guide_scroll: 0,
             guide_items: crate::catalog::build_catalog(&crate::catalog::CommandOverrides::default(), &[]),
             history: Vec::new(),
+            history_scroll: 0,
             hover: None,
             toast: None,
             hits: Vec::new(),
@@ -468,7 +472,7 @@ impl UiState {
         }
     }
 
-    /// رسم كبسولة الـ Overlay العائمة غير السارقة للتركيز (Talon-style Mini HUD)
+    /// رسم كبسولة الـ Overlay العائمة المدمجة والقابلة للسحب (Talon-style Mini HUD)
     pub fn render_overlay(&self, c: &mut dyn Canvas, width: f64, height: f64) {
         let t = Theme::DARK;
         let accent = if self.sleeping {
@@ -478,18 +482,18 @@ impl UiState {
         } else {
             t.accent
         };
-        c.fill_round_rect(1.0, 1.0, width - 2.0, height - 2.0, 21.0, Color::rgba(13, 17, 25, 0.96));
-        c.stroke_round_rect(2.0, 2.0, width - 4.0, height - 4.0, 20.0, accent, 1.5);
+        c.fill_round_rect(1.0, 1.0, width - 2.0, height - 2.0, 16.0, Color::rgba(13, 17, 25, 0.96));
+        c.stroke_round_rect(1.5, 1.5, width - 3.0, height - 4.0 + 1.0, 15.5, accent, 1.3);
 
-        // نقطة الحالة ومستوى الصوت على اليمين (RTL)
-        let dot_x = width - 22.0;
+        // نقطة الحالة ومقبض السحب على اليمين (RTL)
+        let dot_x = width - 16.0;
         let cy = height / 2.0;
         if self.recording && !self.sleeping {
-            c.fill_circle(dot_x, cy, 8.0 + (self.level as f64) * 3.0, t.danger_soft);
+            c.fill_circle(dot_x, cy, 6.0 + (self.level as f64) * 2.5, t.danger_soft);
         }
-        c.fill_circle(dot_x, cy, 5.0, accent);
+        c.fill_circle(dot_x, cy, 4.0, accent);
 
-        // شريط وضع صغير على اليسار
+        // شارة وضع مدمجة على اليسار
         let mode_lbl = if self.sleeping {
             "نائم"
         } else {
@@ -499,14 +503,14 @@ impl UiState {
                 _ => "إملاء",
             }
         };
-        c.fill_round_rect(10.0, 10.0, 58.0, height - 20.0, 10.0, t.surface_2);
+        c.fill_round_rect(7.0, 7.0, 44.0, height - 14.0, 8.0, t.surface_2);
         c.draw_text(
             mode_lbl,
-            10.0,
-            10.0,
-            58.0,
-            height - 20.0,
-            10.5,
+            7.0,
+            7.0,
+            44.0,
+            height - 14.0,
+            9.5,
             true,
             accent,
             TextAlign::Center,
@@ -514,23 +518,23 @@ impl UiState {
         );
 
         let body = if !self.overlay_flash.is_empty() {
-            self.overlay_flash.clone()
+            self.overlay_flash.chars().take(24).collect()
         } else if self.sleeping {
-            "قل «اصحى» للمتابعة".into()
+            "قل «اصحى»".into()
         } else if !self.partial_text.is_empty() {
-            self.partial_text.chars().rev().take(36).collect::<String>().chars().rev().collect()
+            self.partial_text.chars().rev().take(22).collect::<String>().chars().rev().collect()
         } else {
             let m = self.elapsed_secs / 60;
             let s = self.elapsed_secs % 60;
-            format!("مُملي يستمع  •  {:02}:{:02}", m, s)
+            format!("يستمع  {:02}:{:02}", m, s)
         };
         c.draw_text(
             &body,
-            74.0,
+            55.0,
             0.0,
-            width - 110.0,
+            width - 80.0,
             height,
-            11.8,
+            10.5,
             !self.overlay_flash.is_empty(),
             if !self.overlay_flash.is_empty() { t.ok } else { t.text },
             TextAlign::Right,
@@ -1054,6 +1058,7 @@ impl UiState {
             true,
         );
         if !self.history.is_empty() {
+            // زر مسح السجل + أزرار تمرير ▲ ▼ للتصفّح بدون عجلة الماوس!
             let clr_hov = self.is_hover(pad + 16.0, hy + 8.0, 74.0, 24.0);
             c.fill_round_rect(
                 pad + 16.0,
@@ -1076,6 +1081,23 @@ impl UiState {
                 true,
             );
             self.push_hit(pad + 16.0, hy + 8.0, 74.0, 24.0, UiAction::ClearHistory);
+
+            let max_hs = self.history.len().saturating_sub(2);
+            let hs = self.history_scroll.min(max_hs);
+            if self.history.len() > 2 {
+                let up_hov = self.is_hover(pad + 98.0, hy + 8.0, 28.0, 24.0);
+                let dn_hov = self.is_hover(pad + 130.0, hy + 8.0, 28.0, 24.0);
+                c.fill_round_rect(pad + 98.0, hy + 8.0, 28.0, 24.0, 6.0, if up_hov { t.surface_hover } else { t.surface_2 });
+                c.draw_text("▲", pad + 98.0, hy + 8.0, 28.0, 24.0, 10.0, false, if hs > 0 { t.text } else { t.border }, TextAlign::Center, false);
+                self.push_hit(pad + 98.0, hy + 8.0, 28.0, 24.0, UiAction::ScrollHistory(-1));
+
+                c.fill_round_rect(pad + 130.0, hy + 8.0, 28.0, 24.0, 6.0, if dn_hov { t.surface_hover } else { t.surface_2 });
+                c.draw_text("▼", pad + 130.0, hy + 8.0, 28.0, 24.0, 10.0, false, if hs < max_hs { t.text } else { t.border }, TextAlign::Center, false);
+                self.push_hit(pad + 130.0, hy + 8.0, 28.0, 24.0, UiAction::ScrollHistory(1));
+
+                let range_txt = format!("{}-{} / {}", hs + 1, (hs + 2).min(self.history.len()), self.history.len());
+                c.draw_text(&range_txt, pad + 164.0, hy + 8.0, 72.0, 24.0, 10.0, false, t.muted, TextAlign::Center, false);
+            }
         }
         if self.history.is_empty() {
             c.draw_text(
@@ -1091,12 +1113,15 @@ impl UiState {
                 true,
             );
         } else {
+            let max_hs = self.history.len().saturating_sub(2);
+            let hs = self.history_scroll.min(max_hs);
             let mut ry = hy + 38.0;
             let visible: Vec<(usize, String, String)> = self
                 .history
                 .iter()
-                .take(2)
                 .enumerate()
+                .skip(hs)
+                .take(2)
                 .map(|(i, (tm, tx))| (i, tm.clone(), tx.clone()))
                 .collect();
             for (idx, tm, txt) in visible {
@@ -1672,13 +1697,48 @@ impl UiState {
             }
         }
 
-        // شريط التمرير السفلي للمعلومات
+        // شريط التمرير السفلي مع أزرار ▲ / ▼ للتصفّح بدون عجلة الماوس!
+        let by = ly + lh - 30.0;
+        let up_hov = self.is_hover(pad + cw - 126.0, by, 108.0, 24.0);
+        c.fill_round_rect(pad + cw - 126.0, by, 108.0, 24.0, 7.0, if up_hov { t.surface_hover } else { t.surface_2 });
+        c.stroke_round_rect(pad + cw - 126.0, by, 108.0, 24.0, 7.0, t.border, 1.0);
+        c.draw_text(
+            "▲ الصفحة السابقة",
+            pad + cw - 126.0,
+            by,
+            108.0,
+            24.0,
+            10.2,
+            false,
+            if start > 0 { t.text } else { t.muted },
+            TextAlign::Center,
+            true,
+        );
+        self.push_hit(pad + cw - 126.0, by, 108.0, 24.0, UiAction::ScrollGuide(-(visible as i32)));
+
+        let dn_hov = self.is_hover(pad + 18.0, by, 108.0, 24.0);
+        c.fill_round_rect(pad + 18.0, by, 108.0, 24.0, 7.0, if dn_hov { t.surface_hover } else { t.surface_2 });
+        c.stroke_round_rect(pad + 18.0, by, 108.0, 24.0, 7.0, t.border, 1.0);
+        c.draw_text(
+            "▼ الصفحة التالية",
+            pad + 18.0,
+            by,
+            108.0,
+            24.0,
+            10.2,
+            false,
+            if end < total { t.text } else { t.muted },
+            TextAlign::Center,
+            true,
+        );
+        self.push_hit(pad + 18.0, by, 108.0, 24.0, UiAction::ScrollGuide(visible as i32));
+
         let foot_s = if total > 0 {
-            format!("عرض {}–{} من {} · مرّر بعجلة الماوس لرؤية الباقي", start + 1, end, total)
+            format!("عرض {}–{} من {}", start + 1, end, total)
         } else {
             "0 أمر".into()
         };
-        c.draw_text(&foot_s, pad + 18.0, ly + lh - 24.0, cw - 36.0, 20.0, 10.5, false, t.muted, TextAlign::Center, true);
+        c.draw_text(&foot_s, pad + 132.0, by, cw - 264.0, 24.0, 10.8, false, t.muted, TextAlign::Center, true);
     }
 
     fn draw_set_row_label(&self, c: &mut dyn Canvas, pad: f64, ry: f64, cw: f64, lbl: &str, t: Theme) {

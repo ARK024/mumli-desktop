@@ -278,8 +278,8 @@ pub mod imp {
     }
 
     pub fn render_overlay_to_png(state: &UiState, out_path: &Path) -> Result<(), String> {
-        let w = 340.0;
-        let h = 46.0;
+        let w = 236.0;
+        let h = 34.0;
         let c_out = CString::new(out_path.to_string_lossy().as_bytes())
             .map_err(|_| "مسار صورة غير صالح".to_string())?;
         unsafe {
