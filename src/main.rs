@@ -44,6 +44,7 @@ struct Args {
     transcribe: Option<PathBuf>,
     batch: Option<PathBuf>,
     selftest: bool,
+    check_mic: bool,
     screenshot_ui: Option<PathBuf>,
     lang: String,
     format: String,
@@ -58,6 +59,7 @@ fn parse_args() -> Args {
         transcribe: None,
         batch: None,
         selftest: false,
+        check_mic: false,
         screenshot_ui: None,
         lang: "ar".into(),
         format: "txt".into(),
@@ -110,6 +112,10 @@ fn parse_args() -> Args {
                 args.selftest = true;
                 i += 1;
             }
+            "--check-mic" => {
+                args.check_mic = true;
+                i += 1;
+            }
             "--version" | "-V" => {
                 println!("mumli {}", VERSION);
                 std::process::exit(0);
@@ -122,6 +128,7 @@ fn parse_args() -> Args {
                        mumli --transcribe FILE [--format txt|srt|vtt] [--out FILE]  تفريغ ملف بدون واجهة\n\
                        mumli --batch DIR [--format txt|srt|vtt]     تفريغ كل ملفات الصوت/الفيديو في مجلد\n\
                        mumli --selftest                             فحص ذاتي للمحرّك والأوامر\n\
+                       mumli --check-mic                            فحص الميكروفونات ومستوى الصوت\n\
                        mumli --version                              عرض رقم الإصدار",
                     VERSION
                 );
@@ -605,6 +612,8 @@ fn run_windows_tray(args: Args) -> i32 {
     let mut active_mic: Option<win32::MicCapture> = None;
     let mut audio_rx: Option<mpsc::Receiver<Vec<f32>>> = None;
     let mut rec_started: Option<Instant> = None;
+    let mut sleep_paused_secs: u64 = 0;
+    let mut sleep_since: Option<Instant> = None;
     let mut target_hwnd: usize = 0;
     let mut file_cancel: Option<Arc<AtomicBool>> = None;
     let mut file_job_seq: u64 = 0;
@@ -814,6 +823,8 @@ fn run_windows_tray(args: Args) -> i32 {
                                 active_mic = Some(mic);
                                 audio_rx = Some(rx);
                                 rec_started = Some(Instant::now());
+                                sleep_paused_secs = 0;
+                                sleep_since = None;
                                 started_via_ptt = settings.ptt && win32::is_hotkey_down(&settings.hotkey);
                                 tray.set_recording(true);
                                 ui::win_gdiplus::set_overlay_visible(true);
@@ -993,6 +1004,27 @@ fn run_windows_tray(args: Args) -> i32 {
                         "وضع الاختصار: اضغط وتكلّم (PTT)"
                     } else {
                         "وضع الاختصار: اضغط للتبديل (بدء/إيقاف)"
+                    };
+                    refresh_ui_settings(&settings, Some(msg));
+                }
+                ui::UiAction::ToggleAutoCopyFile => {
+                    settings.auto_copy_file = !settings.auto_copy_file;
+                    settings.save_patch();
+                    let msg = if settings.auto_copy_file {
+                        "✓ سيتم نسخ نص الملف تلقائيًا بعد التفريغ"
+                    } else {
+                        "تم إيقاف النسخ التلقائي بعد تفريغ الملف"
+                    };
+                    refresh_ui_settings(&settings, Some(msg));
+                }
+                ui::UiAction::ToggleStartMinimized => {
+                    settings.start_minimized = !settings.start_minimized;
+                    settings.save_patch();
+                    tray.set_start_minimized(settings.start_minimized);
+                    let msg = if settings.start_minimized {
+                        "✓ سيبدأ البرنامج مخفيًا في شريط المهام"
+                    } else {
+                        "سيبدأ البرنامج بنافذة ظاهرة"
                     };
                     refresh_ui_settings(&settings, Some(msg));
                 }
@@ -1232,6 +1264,7 @@ fn run_windows_tray(args: Args) -> i32 {
             let dialect = settings.dialect.clone();
             let speed = settings.speed.clone();
             let hw = settings.hotwords.clone();
+            let auto_copy_file = settings.auto_copy_file;
             let reused_eng = if active_mic.is_none() {
                 engines.get(&lang).cloned()
             } else {
@@ -1348,10 +1381,15 @@ fn run_windows_tray(args: Args) -> i32 {
                             if text.trim().is_empty() {
                                 fail_file("لم يُلتقط كلام واضح في الملف — تحقّق من اللغة المختارة ومستوى الصوت.".into());
                             } else {
+                                let copied = !batch_mode
+                                    && auto_copy_file
+                                    && win32::clipboard_set_text(&text);
                                 let toast_msg = if batch_mode && remaining > 0 {
                                     "✓ حُفظ TXT+SRT بجانب الملف — جارٍ التالي"
                                 } else if batch_mode {
                                     "✓ اكتملت الدفعة وحُفظ TXT+SRT بجانب كل ملف"
+                                } else if copied {
+                                    "✓ اكتمل التفريغ ونُسخ النص للحافظة"
                                 } else {
                                     "✓ اكتمل تفريغ الملف (TXT + SRT + VTT)"
                                 };
@@ -1565,12 +1603,25 @@ fn run_windows_tray(args: Args) -> i32 {
                                         partial_opt = Some(String::new());
                                     }
                                 }
-                                let secs = rec_started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
-                                let silent_warn = secs >= 3 && !heard_any_audio;
+                                let is_sleeping = router.sleeping;
+                                if is_sleeping {
+                                    if sleep_since.is_none() {
+                                        sleep_since = Some(Instant::now());
+                                    }
+                                } else if let Some(ss) = sleep_since.take() {
+                                    sleep_paused_secs += ss.elapsed().as_secs();
+                                }
+                                let active_pause = sleep_paused_secs
+                                    + sleep_since.map(|ss| ss.elapsed().as_secs()).unwrap_or(0);
+                                let secs = rec_started
+                                    .map(|s| s.elapsed().as_secs().saturating_sub(active_pause))
+                                    .unwrap_or(0);
+                                let silent_warn = !is_sleeping && secs >= 3 && !heard_any_audio;
                                 let committed = router.typed_text.clone();
                                 let ram = win32::process_ram_mb();
                                 ui::win_gdiplus::update_state(|u| {
                                     u.level = lvl;
+                                    u.sleeping = is_sleeping;
                                     u.mic_silent_warn = silent_warn;
                                     u.elapsed_secs = secs;
                                     u.committed_text = committed;
@@ -1838,6 +1889,85 @@ fn run_screenshots(out_dir: &Path) -> i32 {
     0
 }
 
+fn classify_mic_peak(peak: f32) -> &'static str {
+    if peak < 0.008 {
+        "مكتوم أو صامت تمامًا"
+    } else if peak < 0.05 {
+        "ضعيف جدًا — قرّب الميكروفون أو ارفع مستوى الكسب"
+    } else if peak > 0.95 {
+        "مرتفع جدًا (تشبّع محتمل)"
+    } else {
+        "سليم ومناسب للإملاء"
+    }
+}
+
+fn run_check_mic() -> i32 {
+    println!("[check-mic] === فحص الميكروفونات (mumli v{}) ===", VERSION);
+    #[cfg(not(windows))]
+    {
+        println!("فحص التقاط الميكروفون المباشر متاح على ويندوز عبر winmm.");
+        println!("الأجهزة المكتشفة: {}", win32::mic_device_count());
+        0
+    }
+    #[cfg(windows)]
+    {
+        let settings = Settings::load();
+        let mics = win32::list_mic_devices();
+        println!("عدد أجهزة الإدخال: {}", mics.len());
+        for (i, m) in mics.iter().enumerate() {
+            println!("  [{}] {}", i, m);
+        }
+        if mics.is_empty() {
+            eprintln!("❌ لم يُكتشف أي ميكروفون.");
+            return 1;
+        }
+        let target = if settings.mic.trim().is_empty() {
+            "الافتراضي للنظام"
+        } else {
+            settings.mic.trim()
+        };
+        println!("جارٍ اختبار الالتقاط من «{}» لمدة ثانيتين — تحدّث الآن...", target);
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let mic = match win32::MicCapture::start(tx, &settings.mic) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("❌ تعذّر فتح الميكروفون: {}", e);
+                return 1;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut total_samples: usize = 0;
+        let mut peak: f32 = 0.0;
+        let mut sum_sq: f64 = 0.0;
+        while Instant::now() < deadline {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(80)) {
+                total_samples += chunk.len();
+                for &x in &chunk {
+                    let a = x.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    sum_sq += (x as f64) * (x as f64);
+                }
+            }
+        }
+        mic.stop();
+        let rms = if total_samples > 0 {
+            (sum_sq / total_samples as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        println!(
+            "العيّنات: {} | الذروة (peak): {:.4} | المتوسط (RMS): {:.4} | التقييم: {}",
+            total_samples,
+            peak,
+            rms,
+            classify_mic_peak(peak)
+        );
+        if total_samples == 0 || peak < 0.008 { 2 } else { 0 }
+    }
+}
+
 fn main() {
     let args = parse_args();
     let code = if let Some(ref dir) = args.screenshot_ui {
@@ -1853,6 +1983,8 @@ fn main() {
         }
     } else if args.selftest {
         run_selftest(&args)
+    } else if args.check_mic {
+        run_check_mic()
     } else if let Some(ref dir) = args.batch {
         run_batch(&args, dir)
     } else if let Some(ref file) = args.transcribe {
@@ -2052,6 +2184,14 @@ mod tests {
         assert!(out.ends_with(')'));
         let empty = storage::expand_placeholders("قيمة:{clipboard}", None);
         assert_eq!(empty, "قيمة:");
+    }
+
+    #[test]
+    fn test_mic_peak_classification() {
+        assert_eq!(classify_mic_peak(0.0), "مكتوم أو صامت تمامًا");
+        assert_eq!(classify_mic_peak(0.02), "ضعيف جدًا — قرّب الميكروفون أو ارفع مستوى الكسب");
+        assert_eq!(classify_mic_peak(0.45), "سليم ومناسب للإملاء");
+        assert_eq!(classify_mic_peak(0.99), "مرتفع جدًا (تشبّع محتمل)");
     }
 
     #[test]

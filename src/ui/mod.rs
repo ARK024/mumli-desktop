@@ -41,6 +41,8 @@ pub enum UiAction {
     CycleMic,
     ToggleBeep,
     TogglePtt,
+    ToggleAutoCopyFile,
+    ToggleStartMinimized,
     ToggleAutostart,
     PickFile,
     CancelFile,
@@ -775,7 +777,11 @@ impl UiState {
         // العنوان والحالة ومؤقت الجلسة بجانب زر المايك
         let info_w = cw - 250.0;
         let info_x = pad + 118.0;
-        let main_lbl = if self.recording {
+        let main_lbl = if self.recording && self.sleeping {
+            let m = self.elapsed_secs / 60;
+            let s = self.elapsed_secs % 60;
+            format!("نائم — قل «اصحى»  •  {:02}:{:02}", m, s)
+        } else if self.recording {
             let m = self.elapsed_secs / 60;
             let s = self.elapsed_secs % 60;
             format!("جارٍ الاستماع  •  {:02}:{:02}", m, s)
@@ -790,7 +796,13 @@ impl UiState {
             28.0,
             17.5,
             true,
-            if self.recording { t.danger } else { t.text },
+            if self.recording && self.sleeping {
+                t.warn
+            } else if self.recording {
+                t.danger
+            } else {
+                t.text
+            },
             TextAlign::Right,
             true,
         );
@@ -836,7 +848,9 @@ impl UiState {
             } else {
                 4.0
             };
-            let col = if self.recording {
+            let col = if self.recording && self.sleeping {
+                t.warn
+            } else if self.recording {
                 if i % 2 == 0 { t.danger } else { t.accent }
             } else {
                 t.border
@@ -1265,22 +1279,22 @@ impl UiState {
         let pad = 28.0;
         let cw = w - pad * 2.0;
 
-        // بطاقة 1: الصوت واللغة والوضع
+        // بطاقة 1: الصوت واللغة والوضع والسلوك
         let y1 = 88.0;
-        let h1 = 280.0;
+        let h1 = 308.0;
         c.fill_round_rect(pad, y1, cw, h1, 16.0, t.surface);
         c.stroke_round_rect(pad, y1, cw, h1, 16.0, t.border, 1.0);
 
-        let mut ry = y1 + 16.0;
+        let mut ry = y1 + 10.0;
         // لغة التعرّف
         self.draw_set_row_label(c, pad, ry, cw, "لغة التعرّف الأساسية", t);
         self.draw_pill(c, pad + 20.0, ry + 5.0, 96.0, 32.0, "English", self.settings.lang == "en", t, UiAction::SetLang("en"));
         self.draw_pill(c, pad + 124.0, ry + 5.0, 96.0, 32.0, "العربية", self.settings.lang == "ar", t, UiAction::SetLang("ar"));
-        ry += 50.0;
+        ry += 44.0;
         c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
 
         // اللهجة العربية
-        ry += 6.0;
+        ry += 5.0;
         self.draw_set_row_label(c, pad, ry, cw, "اللهجة العربية (لرفع الدقة)", t);
         let mut lx = pad + 20.0;
         for (val, lbl) in [("ar-IQ", "عراقي"), ("ar-Gulf", "خليجي"), ("ar-Levantine", "شامي"), ("ar-EG", "مصري"), ("ar", "فصحى")] {
@@ -1288,69 +1302,97 @@ impl UiState {
             self.draw_pill(c, lx, ry + 5.0, pw, 32.0, lbl, self.settings.dialect == val, t, UiAction::SetDialect(val));
             lx += pw + 6.0;
         }
-        ry += 50.0;
+        ry += 44.0;
         c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
 
         // وضع الإملاء
-        ry += 6.0;
+        ry += 5.0;
         self.draw_set_row_label(c, pad, ry, cw, "وضع الإملاء الافتراضي", t);
         self.draw_pill(c, pad + 20.0, ry + 5.0, 92.0, 32.0, "كود", self.settings.mode == "code", t, UiAction::SetMode("code"));
         self.draw_pill(c, pad + 120.0, ry + 5.0, 92.0, 32.0, "أوامر", self.settings.mode == "command", t, UiAction::SetMode("command"));
         self.draw_pill(c, pad + 220.0, ry + 5.0, 92.0, 32.0, "إملاء", self.settings.mode == "dictate", t, UiAction::SetMode("dictate"));
-        ry += 50.0;
+        ry += 44.0;
         c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
 
         // السرعة
-        ry += 6.0;
+        ry += 5.0;
         self.draw_set_row_label(c, pad, ry, cw, "سرعة التحويل والأداء", t);
         self.draw_pill(c, pad + 20.0, ry + 5.0, 96.0, 32.0, "أعلى دقة", self.settings.speed == "accurate", t, UiAction::SetSpeed("accurate"));
         self.draw_pill(c, pad + 124.0, ry + 5.0, 96.0, 32.0, "متوازن", self.settings.speed == "balanced", t, UiAction::SetSpeed("balanced"));
         self.draw_pill(c, pad + 228.0, ry + 5.0, 106.0, 32.0, "سرعة قصوى", self.settings.speed == "fast", t, UiAction::SetSpeed("fast"));
-        ry += 50.0;
+        ry += 44.0;
         c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
 
-        // نغمة البدء والإيقاف + اختيار الميكروفون
-        ry += 6.0;
-        self.draw_set_row_label(c, pad, ry, cw, "نغمة التنبيه والميكروفون", t);
-        self.draw_pill(
-            c,
-            pad + 20.0,
-            ry + 5.0,
-            106.0,
-            32.0,
-            if self.settings.beep { "✓ النغمة مفعّلة" } else { "النغمة معطّلة" },
-            self.settings.beep,
-            t,
-            UiAction::ToggleBeep,
-        );
+        // اختيار الميكروفون (عرض أوسع لقراءة الاسم الكامل)
+        ry += 5.0;
+        self.draw_set_row_label(c, pad, ry, cw, "الميكروفون المستخدم", t);
         let mic_lbl = if self.settings.mic.trim().is_empty() {
-            "المايك: الافتراضي".to_string()
+            "الافتراضي للنظام (اضغط للتبديل)".to_string()
         } else {
-            let short: String = self.settings.mic.chars().take(22).collect();
+            let short: String = self.settings.mic.chars().take(34).collect();
             format!("مايك: {}", short)
         };
         self.draw_pill(
             c,
-            pad + 134.0,
+            pad + 20.0,
             ry + 5.0,
-            230.0,
+            340.0,
             32.0,
             &mic_lbl,
             !self.settings.mic.trim().is_empty(),
             t,
             UiAction::CycleMic,
         );
+        ry += 44.0;
+        c.draw_line(pad + 20.0, ry, pad + cw - 20.0, ry, t.border_soft, 1.0);
+
+        // سلوك التطبيق
+        ry += 5.0;
+        self.draw_set_row_label(c, pad, ry, cw, "سلوك التطبيق", t);
+        self.draw_pill(
+            c,
+            pad + 20.0,
+            ry + 5.0,
+            116.0,
+            32.0,
+            if self.settings.beep { "✓ النغمة مفعّلة" } else { "النغمة معطّلة" },
+            self.settings.beep,
+            t,
+            UiAction::ToggleBeep,
+        );
+        self.draw_pill(
+            c,
+            pad + 144.0,
+            ry + 5.0,
+            148.0,
+            32.0,
+            if self.settings.auto_copy_file { "✓ نسخ تلقائي للملف" } else { "نسخ تلقائي للملف" },
+            self.settings.auto_copy_file,
+            t,
+            UiAction::ToggleAutoCopyFile,
+        );
+        self.draw_pill(
+            c,
+            pad + 300.0,
+            ry + 5.0,
+            112.0,
+            32.0,
+            if self.settings.start_minimized { "✓ بدء مخفيًا" } else { "بدء مخفيًا" },
+            self.settings.start_minimized,
+            t,
+            UiAction::ToggleStartMinimized,
+        );
 
         // بطاقة 2: الاختصار العام + وضع اضغط-وتكلّم (Push-to-Talk)
-        let y2 = y1 + h1 + 16.0;
-        let h2 = 104.0;
+        let y2 = y1 + h1 + 14.0;
+        let h2 = 96.0;
         c.fill_round_rect(pad, y2, cw, h2, 16.0, t.surface);
         c.stroke_round_rect(pad, y2, cw, h2, 16.0, t.border, 1.0);
-        c.draw_text("الاختصار العام لبدء وإيقاف الإملاء", pad + 200.0, y2 + 14.0, cw - 222.0, 24.0, 13.5, true, t.text, TextAlign::Right, true);
+        c.draw_text("الاختصار العام لبدء وإيقاف الإملاء", pad + 200.0, y2 + 12.0, cw - 222.0, 24.0, 13.5, true, t.text, TextAlign::Right, true);
         self.draw_pill(
             c,
             pad + 22.0,
-            y2 + 11.0,
+            y2 + 9.0,
             162.0,
             28.0,
             if self.settings.ptt { "✓ اضغط وتكلّم (PTT)" } else { "وضع: اضغط للتبديل" },
@@ -1368,41 +1410,41 @@ impl UiState {
             ("ctrl+alt+m", "Ctrl+Alt+M"),
         ] {
             let pw = if lbl.len() > 12 { 132.0 } else if lbl.len() > 4 { 104.0 } else { 64.0 };
-            self.draw_pill(c, hx, y2 + 50.0, pw, 34.0, lbl, self.settings.hotkey == val, t, UiAction::SetHotkey(val));
+            self.draw_pill(c, hx, y2 + 46.0, pw, 34.0, lbl, self.settings.hotkey == val, t, UiAction::SetHotkey(val));
             hx += pw + 8.0;
         }
 
         // بطاقة 3: الملفات المتقدّمة، التشغيل التلقائي، والفحص الذاتي
-        let y3 = y2 + h2 + 16.0;
-        let h3 = 112.0;
+        let y3 = y2 + h2 + 14.0;
+        let h3 = 104.0;
         c.fill_round_rect(pad, y3, cw, h3, 16.0, t.surface);
         c.stroke_round_rect(pad, y3, cw, h3, 16.0, t.border, 1.0);
-        c.draw_text("أدوات سريعة والتشغيل مع ويندوز", pad + 22.0, y3 + 14.0, cw - 44.0, 22.0, 13.5, true, t.text, TextAlign::Right, true);
+        c.draw_text("أدوات سريعة والتشغيل مع ويندوز", pad + 22.0, y3 + 12.0, cw - 44.0, 22.0, 13.5, true, t.text, TextAlign::Right, true);
 
         let bw = (cw - 80.0) / 6.0;
         let mut fx = pad + cw - 20.0;
         fx -= bw;
-        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Settings, "settings", t, UiAction::OpenSettingsFile);
+        self.draw_ghost_btn(c, fx, y3 + 48.0, bw, 38.0, Icon::Settings, "settings", t, UiAction::OpenSettingsFile);
         fx -= bw + 8.0;
-        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Keyboard, "أوامري", t, UiAction::OpenCommandsFile);
+        self.draw_ghost_btn(c, fx, y3 + 48.0, bw, 38.0, Icon::Keyboard, "أوامري", t, UiAction::OpenCommandsFile);
         fx -= bw + 8.0;
-        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::File, "notes.txt", t, UiAction::OpenNotesFile);
+        self.draw_ghost_btn(c, fx, y3 + 48.0, bw, 38.0, Icon::File, "notes.txt", t, UiAction::OpenNotesFile);
         fx -= bw + 8.0;
-        self.draw_ghost_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Folder, "المجلد", t, UiAction::OpenAppFolder);
+        self.draw_ghost_btn(c, fx, y3 + 48.0, bw, 38.0, Icon::Folder, "المجلد", t, UiAction::OpenAppFolder);
         fx -= bw + 8.0;
         self.draw_pill(
             c,
             fx,
-            y3 + 52.0,
+            y3 + 48.0,
             bw,
-            40.0,
+            38.0,
             if self.autostart { "✓ مع ويندوز" } else { "مع ويندوز" },
             self.autostart,
             t,
             UiAction::ToggleAutostart,
         );
         fx -= bw + 8.0;
-        self.draw_primary_btn(c, fx, y3 + 52.0, bw, 40.0, Icon::Check, "فحص ذاتي", t, UiAction::RunSelftest);
+        self.draw_primary_btn(c, fx, y3 + 48.0, bw, 38.0, Icon::Check, "فحص ذاتي", t, UiAction::RunSelftest);
     }
 
     fn draw_guide_tab(&mut self, c: &mut dyn Canvas, _x: f64, _y: f64, w: f64, _h: f64, t: Theme) {

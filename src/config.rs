@@ -81,6 +81,7 @@ pub struct Settings {
     pub beep: bool,
     pub dark: bool,
     pub start_minimized: bool,
+    pub auto_copy_file: bool,
     pub hotwords: String,
     pub snippets: String,
     pub user_commands: String,
@@ -101,6 +102,7 @@ impl Default for Settings {
             beep: true,
             dark: true,
             start_minimized: false,
+            auto_copy_file: false,
             hotwords: String::new(),
             snippets: String::new(),
             user_commands: String::new(),
@@ -156,6 +158,9 @@ impl Settings {
         if let Some(v) = j.get("start_minimized").and_then(Json::as_bool) {
             s.start_minimized = v;
         }
+        if let Some(v) = j.get("auto_copy_file").and_then(Json::as_bool) {
+            s.auto_copy_file = v;
+        }
         if let Some(v) = j.get("hotwords").and_then(Json::as_str) {
             s.hotwords = v.trim().to_string();
         }
@@ -193,6 +198,7 @@ impl Settings {
         obj.set_obj("beep", Json::Bool(self.beep));
         obj.set_obj("dark", Json::Bool(self.dark));
         obj.set_obj("start_minimized", Json::Bool(self.start_minimized));
+        obj.set_obj("auto_copy_file", Json::Bool(self.auto_copy_file));
         obj.set_obj("hotwords", Json::Str(self.hotwords.clone()));
         obj.set_obj("snippets", Json::Str(self.snippets.clone()));
         obj.set_obj("user_commands", Json::Str(self.user_commands.clone()));
