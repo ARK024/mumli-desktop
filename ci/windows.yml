@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: windows-build-rust
+  group: windows-build-rust-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
