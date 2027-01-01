@@ -28,6 +28,8 @@ pub enum UiAction {
     SwitchTab(Tab),
     ToggleTheme,
     ToggleRecording,
+    StartRecording,
+    StopRecording,
     CancelRecording,
     CopyLive,
     ReformatLive,
@@ -855,7 +857,17 @@ impl UiState {
             c.fill_gradient_round_rect(mic_cx - 33.0, mic_cy - 33.0, 66.0, 66.0, 33.0, t.accent, t.accent_2);
             draw_icon(c, Icon::Mic, mic_cx, mic_cy, 24.0, t.accent_text);
         }
-        self.push_hit(mic_cx - 38.0, mic_cy - 38.0, 76.0, 76.0, UiAction::ToggleRecording);
+        self.push_hit(
+            mic_cx - 38.0,
+            mic_cy - 38.0,
+            76.0,
+            76.0,
+            if self.recording {
+                UiAction::StopRecording
+            } else {
+                UiAction::StartRecording
+            },
+        );
 
         // العنوان والحالة ومؤقت الجلسة بجانب زر المايك
         let info_w = cw - 250.0;

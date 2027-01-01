@@ -1774,6 +1774,8 @@ pub mod imp {
     #[derive(Debug, Clone, Copy)]
     pub enum TrayEvent {
         Toggle,
+        Start,
+        Stop,
         Mode(&'static str),
         Lang(&'static str),
         OpenWindow,
@@ -1920,7 +1922,14 @@ pub mod imp {
     ) -> isize {
         match msg {
             WM_HOTKEY if wp == HOTKEY_ID as usize => {
-                emit(TrayEvent::Toggle);
+                use std::sync::atomic::AtomicU64;
+                static LAST_HK_MS: AtomicU64 = AtomicU64::new(0);
+                let now_ms = unsafe { GetTickCount64() };
+                let prev = LAST_HK_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) > 350 {
+                    LAST_HK_MS.store(now_ms, Ordering::Relaxed);
+                    emit(TrayEvent::Toggle);
+                }
                 0
             }
             WM_USER_SET_HOTKEY => {
@@ -1943,8 +1952,16 @@ pub mod imp {
                 let ev = (lp & 0xFFFF) as u32;
                 let now_ms = unsafe { GetTickCount64() };
                 if ev == WM_LBUTTONUP {
+                    let prev = LAST_LCLICK_MS.load(Ordering::Relaxed);
                     LAST_LCLICK_MS.store(now_ms, Ordering::Relaxed);
-                    emit(TrayEvent::Toggle);
+                    if now_ms.saturating_sub(prev) > 350 {
+                        // إرسال أمر صريح (Start أو Stop) حسب حالة التسجيل اللحظية يمنع الارتداد نهائيًا
+                        if TRAY_REC.load(Ordering::Relaxed) {
+                            emit(TrayEvent::Stop);
+                        } else {
+                            emit(TrayEvent::Start);
+                        }
+                    }
                 } else if ev == WM_RBUTTONUP {
                     // تجاهل أي رسالة يمين شبحية تصل مباشرة بعد نقرة يسار (تاتش باد / ويندوز)
                     let prev = LAST_LCLICK_MS.load(Ordering::Relaxed);
@@ -1958,7 +1975,13 @@ pub mod imp {
             WM_COMMAND => {
                 let cmd = (wp & 0xFFFF) as u32;
                 match cmd {
-                    100 => emit(TrayEvent::Toggle),
+                    100 => {
+                        if TRAY_REC.load(Ordering::Relaxed) {
+                            emit(TrayEvent::Stop);
+                        } else {
+                            emit(TrayEvent::Start);
+                        }
+                    }
                     101 => emit(TrayEvent::Mode("dictate")),
                     102 => emit(TrayEvent::Mode("command")),
                     103 => emit(TrayEvent::Mode("code")),

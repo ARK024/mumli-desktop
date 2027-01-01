@@ -715,6 +715,7 @@ fn run_windows_tray(args: Args) -> i32 {
     let mut active_mic: Option<win32::MicCapture> = None;
     let mut audio_rx: Option<mpsc::Receiver<Vec<f32>>> = None;
     let mut rec_started: Option<Instant> = None;
+    let mut last_stop_at: Option<Instant> = None;
     let mut sleep_paused_secs: u64 = 0;
     let mut sleep_since: Option<Instant> = None;
     let mut target_hwnd: usize = 0;
@@ -807,6 +808,8 @@ fn run_windows_tray(args: Args) -> i32 {
         for ev in tray_evs {
             match ev {
                 win32::TrayEvent::Toggle => actions.push(ui::UiAction::ToggleRecording),
+                win32::TrayEvent::Start => actions.push(ui::UiAction::StartRecording),
+                win32::TrayEvent::Stop => actions.push(ui::UiAction::StopRecording),
                 win32::TrayEvent::Mode(m) => actions.push(ui::UiAction::SetMode(m)),
                 win32::TrayEvent::Lang(l) => actions.push(ui::UiAction::SetLang(l)),
                 win32::TrayEvent::OpenWindow => ui::win_gdiplus::show_window(),
@@ -844,6 +847,7 @@ fn run_windows_tray(args: Args) -> i32 {
             }
         }
 
+        let mut rec_action_handled = false;
         for act in actions {
             match act {
                 ui::UiAction::SwitchTab(tab) => {
@@ -855,36 +859,57 @@ fn run_windows_tray(args: Args) -> i32 {
                     let d = settings.dark;
                     ui::win_gdiplus::update_state(|u| u.dark = d);
                 }
-                ui::UiAction::ToggleRecording => {
-                    if let Some(mic) = active_mic.take() {
-                        mic.stop();
-                        audio_rx = None;
-                        rec_started = None;
-                        router.cancel_pending();
-                        tray.set_recording(false);
-                        ui::win_gdiplus::set_overlay_visible(false);
-                        ui::win_gdiplus::set_grid_visible(false);
-                        if settings.beep {
-                            win32::play_chime(false);
+                ui::UiAction::ToggleRecording
+                | ui::UiAction::StartRecording
+                | ui::UiAction::StopRecording => {
+                    if rec_action_handled {
+                        storage::log_line("[live] تجاهل أمر بدء/إيقاف مكرّر في نفس الدورة");
+                        continue;
+                    }
+                    rec_action_handled = true;
+                    let is_rec = active_mic.is_some();
+                    let want_stop = match act {
+                        ui::UiAction::StopRecording => true,
+                        ui::UiAction::StartRecording => false,
+                        _ => is_rec,
+                    };
+                    if want_stop {
+                        if let Some(mic) = active_mic.take() {
+                            last_stop_at = Some(Instant::now());
+                            audio_rx = None;
+                            rec_started = None;
+                            router.cancel_pending();
+                            tray.set_recording(false);
+                            ui::win_gdiplus::set_overlay_visible(false);
+                            ui::win_gdiplus::set_grid_visible(false);
+                            mic.stop();
+                            if settings.beep {
+                                win32::play_chime(false);
+                            }
+                            if !router.typed_text.is_empty() {
+                                storage::append_history(&ddir, &router.typed_text);
+                            }
+                            let hist = storage::load_history(&ddir);
+                            let chars = router.typed_chars;
+                            storage::log_line(&format!("[live] إيقاف صريح · كُتب {} حرف", chars));
+                            ui::win_gdiplus::update_state(|u| {
+                                u.recording = false;
+                                u.sleeping = false;
+                                u.mic_silent_warn = false;
+                                u.level = 0.0;
+                                u.elapsed_secs = 0;
+                                u.partial_text.clear();
+                                u.overlay_flash.clear();
+                                u.history = hist;
+                                u.toast = Some(format!("تم الإيقاف · كُتب {} حرف", chars));
+                            });
+                            tray.notify("انتهى الإملاء", &format!("كُتب {} حرف", chars));
                         }
-                        if !router.typed_text.is_empty() {
-                            storage::append_history(&ddir, &router.typed_text);
+                    } else if !is_rec {
+                        if last_stop_at.is_some_and(|t| t.elapsed() < Duration::from_millis(650)) {
+                            storage::log_line("[live] تجاهل إعادة تشغيل فورية خلال 650ms من الإيقاف");
+                            continue;
                         }
-                        let hist = storage::load_history(&ddir);
-                        let chars = router.typed_chars;
-                        ui::win_gdiplus::update_state(|u| {
-                            u.recording = false;
-                            u.sleeping = false;
-                            u.mic_silent_warn = false;
-                            u.level = 0.0;
-                            u.elapsed_secs = 0;
-                            u.partial_text.clear();
-                            u.overlay_flash.clear();
-                            u.history = hist;
-                            u.toast = Some(format!("تم الإيقاف · كُتب {} حرف", chars));
-                        });
-                        tray.notify("انتهى الإملاء", &format!("كُتب {} حرف", chars));
-                    } else {
                         let need_lang = if router.mode == "code" { "en" } else { settings.lang.as_str() };
                         if !engines.contains_key(need_lang) {
                             let msg = if let Some(err) = engine_errors.get(need_lang) {
@@ -1878,17 +1903,34 @@ fn run_windows_tray(args: Args) -> i32 {
                             }
                             while let Ok(a) = ui_rx.try_recv() {
                                 match a {
-                                    ui::UiAction::ToggleRecording | ui::UiAction::CancelRecording => {
-                                        if matches!(a, ui::UiAction::CancelRecording) {
+                                    ui::UiAction::ToggleRecording
+                                    | ui::UiAction::StopRecording
+                                    | ui::UiAction::CancelRecording => {
+                                        let is_cancel = matches!(a, ui::UiAction::CancelRecording);
+                                        if is_cancel {
                                             cancelled_live = true;
                                         }
+                                        // تحديث فوري للحالة البصرية قبل إغلاق المايك وتصريف المحرّك
+                                        last_stop_at = Some(Instant::now());
+                                        tray.set_recording(false);
+                                        ui::win_gdiplus::set_overlay_visible(false);
+                                        ui::win_gdiplus::set_grid_visible(false);
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.recording = false;
+                                            u.sleeping = false;
+                                            u.level = 0.0;
+                                        });
                                         if let Some(mic) = active_mic.take() {
                                             mic.stop();
                                         }
-                                        tray.set_recording(false);
-                                        if matches!(a, ui::UiAction::ToggleRecording) && settings.beep {
+                                        if !is_cancel && settings.beep {
                                             win32::play_chime(false);
                                         }
+                                        storage::log_line("[live] إيقاف من واجهة البرنامج");
+                                        break;
+                                    }
+                                    ui::UiAction::StartRecording => {
+                                        // يعمل بالفعل — تجاهل أمر البدء المكرّر
                                     }
                                     // معالجة فورية للتنقّل والتمرير والثيم أثناء الإملاء المباشر بلا تجميد!
                                     ui::UiAction::SwitchTab(tab) => {
@@ -2000,14 +2042,27 @@ fn run_windows_tray(args: Args) -> i32 {
                             }
                             while let Ok(ev) = ev_rx.try_recv() {
                                 match ev {
-                                    win32::TrayEvent::Toggle => {
+                                    win32::TrayEvent::Toggle | win32::TrayEvent::Stop => {
+                                        last_stop_at = Some(Instant::now());
+                                        tray.set_recording(false);
+                                        ui::win_gdiplus::set_overlay_visible(false);
+                                        ui::win_gdiplus::set_grid_visible(false);
+                                        ui::win_gdiplus::update_state(|u| {
+                                            u.recording = false;
+                                            u.sleeping = false;
+                                            u.level = 0.0;
+                                        });
                                         if let Some(mic) = active_mic.take() {
                                             mic.stop();
                                         }
-                                        tray.set_recording(false);
                                         if settings.beep {
                                             win32::play_chime(false);
                                         }
+                                        storage::log_line("[live] إيقاف من أيقونة شريط المهام/الاختصار");
+                                        break;
+                                    }
+                                    win32::TrayEvent::Start => {
+                                        // يعمل بالفعل — تجاهل أمر البدء المكرّر
                                     }
                                     win32::TrayEvent::Mode(m) => {
                                         settings.mode = m.into();
@@ -2062,12 +2117,34 @@ fn run_windows_tray(args: Args) -> i32 {
                             }
                         }
                         if active_mic.is_none() {
+                            last_stop_at = Some(Instant::now());
                             win32::mouse_release(false);
                             win32::mouse_release(true);
                             ui::win_gdiplus::set_overlay_visible(false);
                             ui::win_gdiplus::set_grid_visible(false);
                             audio_rx = None;
                             rec_started = None;
+                            // تنظيف أي ضغطات مكرّرة أو متأخّرة وصلت أثناء إنهاء الجلسة
+                            while let Ok(a) = ui_rx.try_recv() {
+                                if !matches!(
+                                    a,
+                                    ui::UiAction::ToggleRecording
+                                        | ui::UiAction::StartRecording
+                                        | ui::UiAction::StopRecording
+                                ) {
+                                    pending_actions.push(a);
+                                }
+                            }
+                            while let Ok(ev) = ev_rx.try_recv() {
+                                if !matches!(
+                                    ev,
+                                    win32::TrayEvent::Toggle
+                                        | win32::TrayEvent::Start
+                                        | win32::TrayEvent::Stop
+                                ) {
+                                    pending_tray_events.push(ev);
+                                }
+                            }
                             if !router.typed_text.is_empty() {
                                 storage::append_history(&ddir, &router.typed_text);
                             }
